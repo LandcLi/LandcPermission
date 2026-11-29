@@ -16,10 +16,19 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NOTE_REPO="$(cd "$REPO_ROOT/../LandcNote" 2>/dev/null && pwd || true)"
+# 两个仓库的相对布局不总是「同级」。CI 里通常只 checkout 一个仓库，
+# 另一个 clone 到别处（本脚本现在就跑在 LandcNote 的 CI 里，而它自己住在
+# LandcPermission —— 因为只有「公开 clone 私有」不需要凭证，反过来要 PAT）。
+# 所以允许外部指定；认不出时由下面的报错说明两种摆法。
+NOTE_REPO="${LANDCNOTE_NOTE_REPO:-}"
+if [ -z "$NOTE_REPO" ]; then
+  NOTE_REPO="$(cd "$REPO_ROOT/../LandcNote" 2>/dev/null && pwd || true)"
+fi
 
 if [ -z "$NOTE_REPO" ] || [ ! -d "$NOTE_REPO/rust" ]; then
-  echo "找不到 LandcNote 仓库（预期与本仓库同级：$REPO_ROOT/../LandcNote）" >&2
+  echo "找不到 LandcNote 仓库（要能在其下看到 rust/）。两种摆法：" >&2
+  echo "  1) 与本仓库同级：$REPO_ROOT/../LandcNote" >&2
+  echo "  2) 任意位置：LANDCNOTE_NOTE_REPO=<路径> bash tooling/e2e-ticket.sh" >&2
   exit 2
 fi
 
