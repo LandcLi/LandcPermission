@@ -103,6 +103,78 @@ jobs:
           path: build/server
           retention-days: 7
 
+  # 票据端到端：本仓库签票 → 文件 → LandcNote 的 note-cli 真验签。
+  #
+  # # 为什么它需要另一仓库和 Rust
+  #
+  # 这一步验的东西**在本仓库里不存在**：跨语言字节对齐、撤销表能不能被 Rust
+  # 的 FileRevocations 读、fail-closed 在真文件缺失时是否成立。把它写成本仓库
+  # 的单测只能验到「我以为」，验不到「对面认不认」。
+  #
+  # # 为什么可以整个跳过
+  #
+  # 它要 checkout LandcNote（另一个仓库），默认的 GITHUB_TOKEN 只在同一 owner
+  # 且仓库公开时够用。配好 LANDCNOTE_REPO_TOKEN 后自动生效，没配时**跳过并打
+  # notice**，不是红 —— 否则每个 fork / PR 都会挂一条与改动无关的红。
+  ticket-e2e:
+    name: Ticket E2E (Go sign → Rust verify)
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - name: Gate
+        id: gate
+        env:
+          NOTE_TOKEN: ${{ secrets.LANDCNOTE_REPO_TOKEN }}
+        run: |
+          if [ -z "$NOTE_TOKEN" ]; then
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            echo "::notice title=跳过票据端到端::未配置 LANDCNOTE_REPO_TOKEN（需要读 LandcNote 仓库）。本 job 的成功不代表端到端跑过。"
+          else
+            echo "run=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 两个仓库必须**同级**：脚本按 `../LandcNote` 找数据平面。
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'yes'
+        with:
+          path: LandcPermission
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'yes'
+        with:
+          repository: LandcLi/LandcNote
+          token: ${{ secrets.LANDCNOTE_REPO_TOKEN }}
+          path: LandcNote
+
+      - uses: actions/setup-go@v5
+        if: steps.gate.outputs.run == 'yes'
+        with:
+          go-version: "1.26.10"
+          cache: true
+          cache-dependency-path: LandcPermission/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.gate.outputs.run == 'yes'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.gate.outputs.run == 'yes'
+        with:
+          workspaces: LandcNote/rust
+
+      # 脚本默认 `cargo build --offline`（本机缓存是热的，不想被网络抖动搞红）。
+      # runner 上缓存是冷的，所以先 fetch，再把 CARGO_FLAGS 置空。
+      - name: Warm cargo registry
+        if: steps.gate.outputs.run == 'yes'
+        working-directory: LandcNote/rust
+        run: cargo fetch --locked
+
+      - name: Run ticket e2e
+        if: steps.gate.outputs.run == 'yes'
+        working-directory: LandcPermission
+        env:
+          CARGO_FLAGS: ""
+        run: bash tooling/e2e-ticket.sh
+
   docker:
     name: Docker build
     runs-on: ubuntu-latest

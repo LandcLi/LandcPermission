@@ -16,7 +16,47 @@ type Config struct {
 	Log      facade.LogConfig
 	Org      OrgServiceConfig
 	Cache    CacheConfig
+	Ticket   TicketConfig
 }
+
+// TicketConfig 是票据签发能力（`other.ticket` 段）。
+//
+// # 为什么用「私钥路径非空」当开关，而不是一个 enabled 布尔
+//
+// 两个开关必然会被配错一次（enabled: true 但没给私钥）。用「给了私钥就是开」
+// 只有一种状态，没有不一致的余地。要关掉就删掉配置。
+type TicketConfig struct {
+	// SSOBaseURL 是 LandcSSO 的地址，用于自省调用方令牌（形态 http://host:port）。
+	SSOBaseURL string
+
+	// PrivateKeyFile 是 ed25519 私钥文件的路径。
+	// 文件内容为 32 字节 seed 的 hex（64 个字符，允许尾部换行），
+	// 与 Rust `ticket-issue keygen` 产出的格式完全一致 —— 两边可互换密钥。
+	//
+	// 这个文件等价于签发权：谁能读它就能签出任意票。别提交进 git。
+	PrivateKeyFile string
+
+	// DefaultTTL 是请求未指定有效期时用的值。
+	DefaultTTL time.Duration
+	// MaxTTL 是硬上限。请求超过它会被钳制（响应里会说明）。
+	MaxTTL time.Duration
+
+	// RevocationFile 是撤销表的导出路径（数据平面读的那个文件）。
+	// 留空表示不导出 —— 那会让撤销「只写库，不生效」，启动时会 warn。
+	RevocationFile string
+}
+
+// Enabled 表示票据能力是否被配置了。
+func (t TicketConfig) Enabled() bool {
+	return t.SSOBaseURL != "" && t.PrivateKeyFile != ""
+}
+
+// 票据默认与上限。默认 12 小时：一张票覆盖一个工作日，够用又不至于太长。
+// 上限 24 小时：再长就该重新走一次登录，而不是拿一张隔夜的票。
+const (
+	defaultTicketTTL = 12 * time.Hour
+	maxTicketTTL     = 24 * time.Hour
+)
 
 // CacheConfig 控制进程内缓存的行为。
 type CacheConfig struct {
@@ -57,7 +97,7 @@ type DatabaseConfig struct {
 	ConnMaxLifetime int
 }
 
-// RedisConfig represents Redis configuration.
+// RedisConfig represents redis configuration.
 type RedisConfig struct {
 	Addr     string
 	Password string
@@ -117,6 +157,19 @@ func extractConfig(fc *frameconfig.Config) *Config {
 	cfg.Cache.EffectiveTTL = defaultEffectiveCacheTTL
 	if v, ok := fc.GetOtherPath("permission", "effective_cache_ttl_seconds"); ok {
 		cfg.Cache.EffectiveTTL = time.Duration(toInt(v)) * time.Second
+	}
+
+	// 票据签发（other.ticket 段）。
+	cfg.Ticket.SSOBaseURL = fc.GetOtherString("ticket", "sso_base_url")
+	cfg.Ticket.PrivateKeyFile = fc.GetOtherString("ticket", "private_key_file")
+	cfg.Ticket.RevocationFile = fc.GetOtherString("ticket", "revocation_file")
+	cfg.Ticket.DefaultTTL = defaultTicketTTL
+	if v, ok := fc.GetOtherPath("ticket", "default_ttl_seconds"); ok {
+		cfg.Ticket.DefaultTTL = time.Duration(toInt(v)) * time.Second
+	}
+	cfg.Ticket.MaxTTL = maxTicketTTL
+	if v, ok := fc.GetOtherPath("ticket", "max_ttl_seconds"); ok {
+		cfg.Ticket.MaxTTL = time.Duration(toInt(v)) * time.Second
 	}
 
 	// 从框架 LogConfig 转换为 facade.LogConfig

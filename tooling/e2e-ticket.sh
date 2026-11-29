@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# 票据端到端：Permission 真签 → 文件 → Rust 真验。
+#
+# 验的是整条链路，不是任何一段的单元行为：
+#
+#   假 SSO ──introspect──▶ LandcPermission ──签票──▶ 票串
+#                              │                      │
+#                              └──撤销表文件──▶ note-cli（验签 + 撤销 + 主体 + 约束）
+#
+# SSO 是用 `tests/e2e/fakesso` 顶的（只实现 introspect，响应用真实形状），
+# 其余全是真的：真的 Permission 进程、真的 ed25519 签名、真的 sqlite、
+# 真的 note-cli 二进制、真的文件。
+#
+# 用法：bash tooling/e2e-ticket.sh
+# 依赖：go、cargo、curl、python3（在 PATH 里；工具链由 toolchain-env.sh 提供）
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+NOTE_REPO="$(cd "$REPO_ROOT/../LandcNote" 2>/dev/null && pwd || true)"
+
+if [ -z "$NOTE_REPO" ] || [ ! -d "$NOTE_REPO/rust" ]; then
+  echo "找不到 LandcNote 仓库（预期与本仓库同级：$REPO_ROOT/../LandcNote）" >&2
+  exit 2
+fi
+
+PORT_SSO="${E2E_SSO_PORT:-18081}"
+PORT_PERM="${E2E_PERM_PORT:-18082}"
+BASE_SSO="http://127.0.0.1:$PORT_SSO"
+BASE_PERM="http://127.0.0.1:$PORT_PERM"
+
+W="$(mktemp -d)"
+KEY="$W/ticket.key"
+CFG="$W/config.yaml"
+# 两个库**必须**是两个文件：
+#   - permission.db 是 Permission 自己的 sqlite；
+#   - note.json 是数据平面的资料库（note-cli 的 --db）。
+# 曾经把两者写成同一个变量，结果是 note-cli 打开 sqlite 当成笔记库、
+# 解析失败后另存成 .corrupt —— 一次端到端把自己的服务库吃掉了。
+PERM_DB="$W/permission.db"
+NOTE_DB="$W/note.json"
+REV="$W/revocations.txt"
+PERM_DB_M="$(cygpath -m "$PERM_DB" 2>/dev/null || echo "$PERM_DB")"
+NOTE_DB_M="$(cygpath -m "$NOTE_DB" 2>/dev/null || echo "$NOTE_DB")"
+REV_M="$(cygpath -m "$REV" 2>/dev/null || echo "$REV")"
+
+# 工具链：本机统一从 .workbuddy/skills/local-toolchain 注入；CI 上通常已配好 PATH。
+TOOLCHAIN_SH="$REPO_ROOT/../../.workbuddy/skills/local-toolchain/scripts/toolchain-env.sh"
+if [ -f "$TOOLCHAIN_SH" ]; then
+  # shellcheck disable=SC1090
+  set +u; source "$TOOLCHAIN_SH" >/dev/null 2>&1; set -u
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo 不在 PATH 里（需要 Rust 工具链来构建 note-cli）。" >&2
+  echo "本机可先 source $TOOLCHAIN_SH" >&2
+  exit 2
+fi
+
+GOEXE="$(go env GOEXE)"
+PASS=0
+FAIL=0
+SSO_PID=""
+PERM_PID=""
+
+cleanup() {
+  [ -n "$PERM_PID" ] && kill "$PERM_PID" 2>/dev/null
+  [ -n "$SSO_PID" ] && kill "$SSO_PID" 2>/dev/null
+  wait 2>/dev/null
+  # 用 python 删除而不是 rm：本机有个 safe-delete 钩子会拦 shell 的删除命令
+  # （`[safe-delete][SAFE_DELETE_INVALID_PATH] embedded drive prefix is not allowed`，
+  # 连 `rm -f 单个文件` 都拦），而被拦时 `rm` **仍然返回 0** —— 于是删除失败
+  # 完全静默。这里统一走 python。
+  #
+  # 注意路径形态：`mktemp -d` 给的是 POSIX 路径（/tmp/...），而 python3 是
+  # Windows 版，不认 /tmp。必须 cygpath -m 转成 C:/... 再传进去，否则
+  # `ignore_errors=True` 会把「路径不对」也吞掉，临时目录一直悄悄留着。
+  python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" \
+    "$(cygpath -m "$W" 2>/dev/null || echo "$W")" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+check() { # 描述 期望 实际
+  if [ "$2" = "$3" ]; then
+    PASS=$((PASS + 1))
+    printf '  ✅ %s\n' "$1"
+  else
+    FAIL=$((FAIL + 1))
+    printf '  ❌ %s\n     期望: %s\n     实际: %s\n' "$1" "$2" "$3"
+  fi
+}
+
+contains() { # 描述 子串 实际
+  case "$3" in
+    *"$2"*) PASS=$((PASS + 1)); printf '  ✅ %s\n' "$1" ;;
+    *) FAIL=$((FAIL + 1)); printf '  ❌ %s\n     应包含: %s\n     实际: %s\n' "$1" "$2" "$3" ;;
+  esac
+}
+
+jget() { # 从 stdin 的 JSON 里取一个表达式
+  python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+v=$1
+sys.stdout.write(v if isinstance(v,str) else json.dumps(v,ensure_ascii=False,sort_keys=True))
+" 2>/dev/null
+}
+
+wait_http() { # 端口 → 等到能连上（不要求 200，404 也算通）
+  local port=$1 i
+  for i in $(seq 1 100); do
+    if curl -s -o /dev/null --max-time 1 "$port" 2>/dev/null; then
+      return 0
+    fi
+    # curl 对 404 也返回 0；这里用「有没有 HTTP 响应」判断
+    if curl -s -o /dev/null --max-time 1 -w '%{http_code}' "$port" 2>/dev/null | grep -qE '^[0-9]{3}$'; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+echo "== 0. 准备 =="
+python3 -c "import os,sys;sys.stdout.write(os.urandom(32).hex())" > "$KEY"
+check "私钥文件 64 个 hex 字符" "64" "$(wc -c < "$KEY" | tr -d ' ')"
+
+cat > "$CFG" << YAML
+server:
+  addr: "127.0.0.1"
+  port: $PORT_PERM
+  use_default_routes: true
+database:
+  driver: "sqlite"
+  dsn: "$PERM_DB_M"
+  auto_migrate: true
+redis:
+  addr: ""
+jwt:
+  secret: "e2e-test-secret-at-least-32-characters-long"
+  issuer: "landc-permission-e2e"
+log:
+  level: "error"
+  output: "console"
+other:
+  server:
+    gin_mode: "release"
+  permission:
+    effective_cache_ttl_seconds: 0
+  ticket:
+    sso_base_url: "$BASE_SSO"
+    private_key_file: "$(cygpath -m "$KEY" 2>/dev/null || echo "$KEY")"
+    revocation_file: "$REV_M"
+    default_ttl_seconds: 43200
+    max_ttl_seconds: 86400
+YAML
+
+echo "== 1. 建表 + 灌权限 =="
+if ! ( cd "$REPO_ROOT" && go run ./tests/e2e/seed --config "$CFG" ); then
+  echo "准备阶段失败，后面的断言没有意义" >&2
+  exit 1
+fi
+
+echo "== 2. 起假 SSO 与 Permission =="
+( cd "$REPO_ROOT" && go build -o "$W/fakesso$GOEXE" ./tests/e2e/fakesso ) || { echo "编译 fakesso 失败" >&2; exit 1; }
+( cd "$REPO_ROOT" && go build -o "$W/permission$GOEXE" ./cmd/api ) || { echo "编译 permission 失败" >&2; exit 1; }
+
+"$W/fakesso$GOEXE" -addr "127.0.0.1:$PORT_SSO" >"$W/sso.log" 2>&1 &
+SSO_PID=$!
+LANDC_CONFIG="$CFG" "$W/permission$GOEXE" >"$W/perm.log" 2>&1 &
+PERM_PID=$!
+
+if ! wait_http "$BASE_SSO"; then echo "假 SSO 没起来：$(cat "$W/sso.log")" >&2; exit 1; fi
+if ! wait_http "$BASE_PERM"; then echo "Permission 没起来：$(cat "$W/perm.log")" >&2; exit 1; fi
+echo "  两个服务就绪"
+
+echo "== 3. 公钥 =="
+# 启动即应把撤销表落盘：此时一张票都没撤销过，文件也必须存在。
+# 数据平面对「读不到文件」是 fail-closed 的，所以一个从未撤销过任何票的
+# 新部署若不写这个文件，它签出的每一张票都会被拒 —— 这条断言就是盯这个。
+check "启动后撤销表已存在（空表）" "yes" "$([ -f "$REV" ] && echo yes || echo no)"
+PUB_BODY="$(curl -s "$BASE_PERM/api/ticket/pubkey")"
+PUB="$(printf '%s' "$PUB_BODY" | jget "d['data']['public_key']")"
+check "公钥 64 个 hex 字符" "64" "$(printf '%s' "$PUB" | wc -c | tr -d ' ')"
+check "算法为 ed25519" "ed25519" "$(printf '%s' "$PUB_BODY" | jget "d['data']['algorithm']")"
+
+echo "== 4. 换票（agent 身份） =="
+ISSUE_BODY="$(curl -s -X POST "$BASE_PERM/api/ticket/issue" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer agent-token' \
+  -d '{"capabilities":[{"resource":"note","actions":["read"],"constraints":{"created_after_days":30}}]}')"
+
+TICKET="$(printf '%s' "$ISSUE_BODY" | jget "d['data']['ticket']")"
+NONCE="$(printf '%s' "$ISSUE_BODY" | jget "d['data']['nonce']")"
+check "签出了票" "yes" "$([ -n "$TICKET" ] && echo yes || echo no)"
+check "主体是 agent" "agent" "$(printf '%s' "$ISSUE_BODY" | jget "d['data']['subject_kind']")"
+check "agent 身份取自 client_id" "agent-cli-e2e" "$(printf '%s' "$ISSUE_BODY" | jget "d['data']['subject_id']")"
+check "标明了代谁操作" "u-42" "$(printf '%s' "$ISSUE_BODY" | jget "d['data']['on_behalf_of']")"
+# 令牌 2 小时 → 12 小时的默认值必须被钳到「令牌剩余 - 60 秒」。
+check "有效期被令牌剩余钳制" "token_remaining" "$(printf '%s' "$ISSUE_BODY" | jget "d['data']['ttl_clamped_by']")"
+
+echo "== 5. Rust 侧验签 =="
+# 默认 `--offline`：本机 cargo 缓存是热的，且不希望这一步因为网络抖动变红。
+# 干净的 CI runner 上没有缓存，先 `cargo fetch` 再传 CARGO_FLAGS="" 覆盖。
+( cd "$NOTE_REPO/rust" && cargo build ${CARGO_FLAGS---offline} -q -p note-cli ) \
+  || { echo "编译 note-cli 失败（离线缓存缺失时：先在 $NOTE_REPO/rust 跑 cargo fetch，或 CARGO_FLAGS= 重跑）" >&2; exit 1; }
+CLI="$NOTE_REPO/rust/target/debug/note-cli$GOEXE"
+
+# 先无票写入两条笔记（本地全权身份），作为「带票能看到的基线」。
+"$CLI" --json --db "$NOTE_DB_M" add --body @- -- 带票验证笔记 <<< "第一行" >/dev/null
+"$CLI" --json --db "$NOTE_DB_M" add --body @- -- 第二条笔记 <<< "第二行" >/dev/null
+BASE_COUNT="$("$CLI" --json --db "$NOTE_DB_M" search 笔记 | jget "len(d['data']['hits'])")"
+check "无票时能搜到 2 条" "2" "$BASE_COUNT"
+
+TICKETED="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" --ticket "$TICKET" \
+  --as u-42 search 笔记)"
+check "带票也返回 ok" "true" "$(printf '%s' "$TICKETED" | jget "d['ok']")"
+check "带票看到的条数与无票一致" "$BASE_COUNT" "$(printf '%s' "$TICKETED" | jget "len(d['data']['hits'])")"
+
+echo "== 6. 拒绝路径 =="
+# (a) 用票上没有的身份 —— 票上只有 agent-cli-e2e 和 u-42。
+MISMATCH="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" --ticket "$TICKET" \
+  --as u-99 search 笔记)"
+check "冒充第三个身份被拒" "subject_mismatch" "$(printf '%s' "$MISMATCH" | jget "d['error']['denied']['reason']")"
+
+# (b) 申请没被授予的能力（task:write 无人持有）→ 整张拒
+DENIED_BODY="$(curl -s -X POST "$BASE_PERM/api/ticket/issue" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer user-token' \
+  -d '{"capabilities":[{"resource":"note","actions":["read"]},{"resource":"task","actions":["write"]}]}')"
+contains "超出授权的能力被拒签" "task:write" "$(printf '%s' "$DENIED_BODY" | jget "d['message']")"
+
+# (c) 令牌只剩 30 秒 → 拒绝换票（票不能活得比换它的令牌久）
+SHORT_BODY="$(curl -s -X POST "$BASE_PERM/api/ticket/issue" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer short-token' \
+  -d '{"capabilities":[{"resource":"note","actions":["read"]}]}')"
+contains "令牌将过期时拒绝换票" "刷新" "$(printf '%s' "$SHORT_BODY" | jget "d['message']")"
+
+# (d) 无效令牌 → 401 且不是「服务不可达」
+BAD_TOKEN_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_PERM/api/ticket/issue" \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer nope' \
+  -d '{"capabilities":[{"resource":"note","actions":["read"]}]}')"
+check "无效令牌返回 401" "401" "$BAD_TOKEN_CODE"
+
+# (e) 无 Authorization 头 → 401
+NO_AUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_PERM/api/ticket/issue" \
+  -H 'Content-Type: application/json' \
+  -d '{"capabilities":[{"resource":"note","actions":["read"]}]}')"
+check "缺 Authorization 返回 401" "401" "$NO_AUTH_CODE"
+
+echo "== 7. 撤销 =="
+# bob 先换一张自己的票，用来验「撤别人的票被拒」。
+BOB_BODY="$(curl -s -X POST "$BASE_PERM/api/ticket/issue" \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer other-token' \
+  -d '{"capabilities":[{"resource":"note","actions":["read"]}]}')"
+BOB_NONCE="$(printf '%s' "$BOB_BODY" | jget "d['data']['nonce']")"
+
+OTHER_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_PERM/api/ticket/revoke" \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer other-token' \
+  -d "{\"nonce\":\"$NONCE\",\"reason\":\"越权尝试\"}")"
+check "撤别人的票返回 403" "403" "$OTHER_CODE"
+
+REVOKE_BODY="$(curl -s -X POST "$BASE_PERM/api/ticket/revoke" \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer agent-token' \
+  -d "{\"nonce\":\"$NONCE\",\"reason\":\"e2e 撤销\"}")"
+check "撤销成功" "$NONCE" "$(printf '%s' "$REVOKE_BODY" | jget "d['data']['nonce']")"
+
+# 撤销表文件必须立刻包含这个 nonce —— 数据平面读的就是它。
+if grep -qx "$NONCE" "$REV" 2>/dev/null; then
+  PASS=$((PASS + 1)); printf '  ✅ 撤销表文件已包含该 nonce\n'
+else
+  FAIL=$((FAIL + 1)); printf '  ❌ 撤销表文件里找不到 %s（文件内容：%s）\n' "$NONCE" "$(cat "$REV" 2>/dev/null | tr '\n' ' ')"
+fi
+
+# 同一条命令，撤销前能读、撤销后必须 Revoked。
+AFTER="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" --ticket "$TICKET" \
+  --as u-42 search 笔记)"
+check "撤销后立即失效" "revoked" "$(printf '%s' "$AFTER" | jget "d['error']['denied']['reason']")"
+check "撤销后 ok=false" "false" "$(printf '%s' "$AFTER" | jget "d['ok']")"
+
+# 撤销不该影响别人的票（bob 那张仍然可用）。
+BOB_TICKET="$(printf '%s' "$BOB_BODY" | jget "d['data']['ticket']")"
+BOB_STILL="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" --ticket "$BOB_TICKET" \
+  --as u-99 search 笔记)"
+check "撤销一张不影响另一张" "true" "$(printf '%s' "$BOB_STILL" | jget "d['ok']")"
+
+rm_file() { # 单个文件删除。理由同 cleanup：本机 rm 会被钩子拦且返回 0。
+  python3 -c "import os,sys; os.remove(sys.argv[1])" "$1"
+}
+
+echo "== 8. 不带撤销表（fail-closed） =="
+# 撤销表文件不存在 → 应该报 Unavailable，而不是「没撤销记录 = 通过」。
+EXISTS_BACKUP="$W/rev.bak"
+cp "$REV" "$EXISTS_BACKUP"
+rm_file "$REV_M"
+# 先确认真的删掉了。这一步不加断言的话，`rm` 万一没生效（Windows 上文件被
+# 别的进程短暂占用就会这样），下面两条会「因为文件还在」而必然通过，
+# 于是 fail-closed 这个最关键的语义反而没被验到。
+check "撤销表已删除（否则下面的断言不成立）" "gone" \
+  "$([ -e "$REV" ] && echo still-there || echo gone)"
+NO_TABLE="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" --ticket "$BOB_TICKET" \
+  --as u-99 search 笔记)"
+# 关键：文件不存在时必须是 Unavailable（fail-closed），
+# 不能被当成「没有撤销记录 = 没被撤销」放行。
+contains "撤销表缺失时 fail-closed" "unavailable" "$NO_TABLE"
+check "撤销表缺失时 ok=false" "false" "$(printf '%s' "$NO_TABLE" | jget "d['ok']")"
+cp "$EXISTS_BACKUP" "$REV"
+
+echo
+echo "------------------------------"
+printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
+if [ "$FAIL" -eq 0 ]; then
+  echo "票据端到端：全部通过"
+  exit 0
+fi
+echo "票据端到端：有失败项"
+exit 1

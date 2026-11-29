@@ -82,3 +82,34 @@ other:
   # 设为 0 可完全关闭缓存 —— 排查「权限改了不生效」时先试这个。
   permission:
     effective_cache_ttl_seconds: 30
+
+  # 票据签发（可选）—— LandcNote 的 agent 用票据读写笔记，这张票由本服务签。
+  #
+  # 不配这一段：整个票据功能关闭，三个端点返回 503 并说明「未配置」。
+  # 单机试用（直接跑 note-cli，不带票）不受影响。
+  #
+  # sso_base_url 与 private_key_file 必须**同时**给。只配一个会让服务启动失败 ——
+  # 那是刻意的：半配置的票据功能看上去能用，实际每个请求都会失败，
+  # 比起不来更难排查。
+  #
+  # ticket:
+  #   # LandcSSO 地址，用于自省调用方令牌（POST /auth/introspect）。
+  #   # 注意：这里不做本地验签。SSO 默认 HS256，其 JWKS 对对称算法返回空集合；
+  #   # 而让本服务持有 SSO 的共享密钥，等于「能读本文件的人可伪造任意用户令牌」。
+  #   sso_base_url: "http://127.0.0.1:8081"
+  #
+  #   # ed25519 私钥：32 字节 seed 的 hex（64 个字符）。
+  #   # 与 Rust `ticket-issue keygen --out <路径>` 产出的格式完全一致，两边可互换：
+  #   #   cargo run -p ticket-issue -- keygen --out ./keys/note-ticket.key
+  #   # 这个文件等价于签发权。别提交进 git，权限设成仅服务账号可读。
+  #   private_key_file: "./keys/note-ticket.key"
+  #
+  #   # 撤销表导出路径 —— 数据平面用 --revocations 读的就是这个文件。
+  #   # 留空表示「只写库不导出」，那样撤销不会传到数据平面（启动时会 warn）。
+  #   # 同机部署时指向数据平面能读到的路径即可；撤销即时生效（全量重写）。
+  #   revocation_file: "./data/note-ticket-revocations.txt"
+  #
+  #   # 有效期。默认 12 小时、上限 24 小时（不配就是这两个值）。
+  #   # 实际有效期还会被「调用方令牌的剩余有效期」钳制 —— 票不能活得比换它的令牌久。
+  #   # default_ttl_seconds: 43200
+  #   # max_ttl_seconds: 86400

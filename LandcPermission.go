@@ -1,7 +1,10 @@
 package landcpermission
 
 import (
+	"encoding/hex"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -9,14 +12,20 @@ import (
 	frameconfig "github.com/LandcLi/landc-go/frame/pkg/config"
 	framedb "github.com/LandcLi/landc-go/frame/pkg/db"
 	"github.com/LandcLi/landc-go/frame/pkg/di"
+	"github.com/LandcLi/landc-go/frame/pkg/meta"
 	"github.com/LandcLi/landc-go/frame/pkg/middleware"
 	"github.com/LandcLi/landc-go/frame/pkg/web"
 
 	"github.com/LandcLi/LandcPermission/api/permission"
 	"github.com/LandcLi/LandcPermission/api/role"
+	ticketapi "github.com/LandcLi/LandcPermission/api/ticket"
+	ticketv1 "github.com/LandcLi/LandcPermission/api/ticket/v1"
+	"github.com/LandcLi/LandcPermission/dao"
 	"github.com/LandcLi/LandcPermission/integration/orgrole"
+	"github.com/LandcLi/LandcPermission/integration/ssoauth"
 	_ "github.com/LandcLi/LandcPermission/internal" // 触发默认实现注册（DI）
 	permissionsvc "github.com/LandcLi/LandcPermission/internal/service_impl/permission"
+	ticketsvc "github.com/LandcLi/LandcPermission/internal/service_impl/ticket"
 	"github.com/LandcLi/LandcPermission/model"
 	"github.com/LandcLi/LandcPermission/service"
 	"github.com/LandcLi/LandcPermission/utility/config"
@@ -46,7 +55,7 @@ func InitWithConfig(cfg *config.Config) (*web.Server, error) {
 	})
 
 	// 框架级中间件（trace / CORS / recovery / 鉴权）
-	server.Engine().Use(middleware.Trace(), middleware.CORS(), middleware.Recovery(), middleware.Auth())
+	server.Engine().Use(middleware.Trace(), middleware.CORS(), middleware.Recovery(), authMiddleware())
 
 	if err := initInfrastructure(cfg); err != nil {
 		return nil, err
@@ -83,6 +92,54 @@ func InitWithConfigAndGin(cfg *config.Config, ginEngine *gin.Engine) error {
 	return nil
 }
 
+// authMiddleware 是框架 JWT 中间件，额外跳过票据的三个端点。
+//
+// # 为什么要跳过
+//
+// 框架的 `middleware.Auth()` 用**本服务自己的** HS256 密钥验令牌（jwt.secret）。
+// 而票据端点的调用方带的是 **SSO 签发的**令牌 —— 两把密钥不同，
+// 不跳过的话，所有合法调用都会在中间件那一层被 401，根本到不了控制器。
+//
+// # 跳过后谁来鉴权
+//
+// 控制器内部：`service.GetTicketService().Issue/Revoke` 第一件事就是调 SSO
+// 的自省接口验证令牌。所以「跳过」不等于「不鉴权」，只是把鉴权的位置从
+// 中间件挪到了控制器 —— 而且验的是同一个权威（SSO），比本地验更严格
+// （本地验只看签名与 exp，自省还能识别已撤销的令牌）。
+//
+// `publickey` 也跳过：公钥本来就是公开信息，数据平面在配 `--pubkey` 时
+// 就要拿到它，要求先登录才能取会让首次接入凭空多一道手续。
+//
+// # 一处必须守住的纪律
+//
+// 这三个路径的鉴权全靠控制器自己的第一行。**新增任何票据端点时，
+// 必须同时把它加进 skip 列表，并在控制器里做身份校验** —— 忘了做，
+// 那个端点就是裸的。`internal/controller/ticket` 的测试钉住了
+// 「不带令牌 → 401」，加端点时请同时加一条同样的断言。
+func authMiddleware() gin.HandlerFunc {
+	return middleware.AuthWithSkip(ticketEndpointPaths()...)
+}
+
+// ticketEndpointPaths 从请求结构体的 meta 标签里读出票据端点路径。
+//
+// 不用字面量：`AuthWithSkip` 的路径必须与路由注册时用的路径**逐字符一致**，
+// 否则跳过会失效（表现为「换票接口永远 401」）。而路由是由同一批 struct tag
+// 生成的 —— 从这里读，两边就不会漂移。
+func ticketEndpointPaths() []string {
+	reqs := []interface{}{
+		&ticketv1.IssueTicketRequest{},
+		&ticketv1.RevokeTicketRequest{},
+		&ticketv1.PublicKeyRequest{},
+	}
+	out := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		if p, ok := meta.Data(req)["path"].(string); ok && p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // RegisterToRouter 把本系统的控制器注册到 server（独立部署使用）。
 func RegisterToRouter(server *web.Server) error {
 	if err := server.RegisterHandler(role.GetRoleController()); err != nil {
@@ -91,11 +148,19 @@ func RegisterToRouter(server *web.Server) error {
 	if err := server.RegisterHandler(permission.GetPermissionController()); err != nil {
 		return fmt.Errorf("注册 permission 控制器失败: %w", err)
 	}
+	if err := server.RegisterHandler(ticketapi.GetTicketController()); err != nil {
+		return fmt.Errorf("注册 ticket 控制器失败: %w", err)
+	}
 	return nil
 }
 
 // RegisterHandlers 把本系统的控制器注册到任意 gin 路由（嵌入到宿主时使用）。
 // 不会挂载全局中间件：中间件链由宿主决定。
+//
+// 注意：宿主模式下 `authMiddleware()` 的票据跳过**不生效**。宿主若也挂了
+// 它自己的 JWT 中间件，票据端点会被那道中间件拦下。此时宿主必须同样
+// 把 `TicketEndpointPaths()` 加进自己的跳过列表 —— 这是库模式的已知约束，
+// 不是 bug。独立部署（InitWithConfig）没有这个问题。
 func RegisterHandlers(router gin.IRouter) error {
 	if _, err := web.RegisterHandlers(router, role.GetRoleController()); err != nil {
 		return fmt.Errorf("注册 role 控制器失败: %w", err)
@@ -103,8 +168,14 @@ func RegisterHandlers(router gin.IRouter) error {
 	if _, err := web.RegisterHandlers(router, permission.GetPermissionController()); err != nil {
 		return fmt.Errorf("注册 permission 控制器失败: %w", err)
 	}
+	if _, err := web.RegisterHandlers(router, ticketapi.GetTicketController()); err != nil {
+		return fmt.Errorf("注册 ticket 控制器失败: %w", err)
+	}
 	return nil
 }
+
+// TicketEndpointPaths 返回票据端点的路径列表，供库模式的宿主配置鉴权跳过。
+func TicketEndpointPaths() []string { return ticketEndpointPaths() }
 
 // initInfrastructure 初始化日志 / DB / 缓存 / 表结构。
 // 前置条件：调用方已完成框架配置加载（InitDefault 或宿主 bootstrap）。
@@ -122,6 +193,9 @@ func initInfrastructure(cfg *config.Config) error {
 	}
 	wireOrgService(cfg)
 	wirePermissionCache(cfg)
+	if err := wireTicket(cfg); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -158,6 +232,90 @@ func wireOrgService(cfg *config.Config) {
 	service.OverrideOrgRoleProvider(orgrole.NewRemoteProvider(cfg.Org.BaseURL, opts...))
 }
 
+// wireTicket 装配票据签发能力（可选）。
+//
+// # 配置了就必须成功，没配置就整体关闭
+//
+// 配了私钥却读不出来 → **启动失败**，不降级。理由：签票是安全边界，
+// 「配错了但服务照跑」会让运维以为票据可用，直到某个 agent 半夜拿不到票。
+// 起不来是更早、更响的失败。
+//
+// 没配置（两个字段都空）→ 完全不装配，控制器返回 503 并说明原因。
+// 这样单机试用（不需要票，直接跑 CLI）不受影响。
+func wireTicket(cfg *config.Config) error {
+	if cfg == nil || !cfg.Ticket.Enabled() {
+		if cfg != nil && (cfg.Ticket.SSOBaseURL != "" || cfg.Ticket.PrivateKeyFile != "") {
+			// 只配了一半：这是最糟的状态 —— 看上去配了，实际不可用。
+			return fmt.Errorf(
+				"票据配置不完整：other.ticket 的 sso_base_url 与 private_key_file 必须同时给（当前 sso_base_url=%q private_key_file=%q）",
+				cfg.Ticket.SSOBaseURL, cfg.Ticket.PrivateKeyFile,
+			)
+		}
+		return nil
+	}
+
+	seed, err := loadTicketSeed(cfg.Ticket.PrivateKeyFile)
+	if err != nil {
+		return err
+	}
+
+	if err := ticketsvc.Configure(
+		ssoauth.New(cfg.Ticket.SSOBaseURL),
+		service.GetPermissionService(),
+		dao.GetTicketDAO(),
+		service.TicketOptions{
+			Seed:           seed,
+			DefaultTTL:     cfg.Ticket.DefaultTTL,
+			MaxTTL:         cfg.Ticket.MaxTTL,
+			RevocationFile: cfg.Ticket.RevocationFile,
+		},
+	); err != nil {
+		return err
+	}
+
+	// 启动时就把撤销表落一次盘。
+	//
+	// 数据平面对「读不到撤销表」是 fail-closed 的（Rust `FileRevocations`
+	// 打不开文件就返回 `Unavailable`，整张票作废）。所以一个**从没撤销过任何票**
+	// 的新部署，如果控制平面不主动写出文件，数据平面会把所有票都拒掉 ——
+	// 而且要等到第一次真正用票才发现，离原因（`FileRevocations` 的语义）
+	// 很远，看起来像「签票坏了」。
+	//
+	// 写出来的是一张只有注释头的空表；因为导出是全量重写，重启写一遍是幂等的，
+	// 也不会覆盖掉已有的撤销记录。
+	//
+	// 写失败 → 启动失败。这条与配置错误同级：撤销表路径不可写，意味着
+	// 之后的每一次撤销都无法传给数据平面，等于「撤销了但不生效」。
+	if _, err := service.GetTicketService().ExportRevocations(); err != nil {
+		return fmt.Errorf("票据撤销表初始化失败（数据平面读不到撤销表会拒绝所有票）: %w", err)
+	}
+	return nil
+}
+
+// loadTicketSeed 读取并解析 ed25519 私钥文件。
+//
+// 文件格式与 Rust `ticket-issue keygen --out` 产出的一致：
+// 32 字节 seed 的 hex（64 字符），允许尾随空白。两边可互换密钥，
+// 所以「用 ticket-issue 生成的测试密钥」可以直接灌进来做端到端测试。
+func loadTicketSeed(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取票据私钥 %s 失败: %w", path, err)
+	}
+	s := strings.TrimSpace(string(raw))
+	if len(s) != 64 {
+		return nil, fmt.Errorf(
+			"票据私钥 %s 应为 32 字节 seed 的 hex（64 个字符），实际 %d 个字符",
+			path, len(s),
+		)
+	}
+	seed, err := hex.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("票据私钥 %s 不是合法 hex: %w", path, err)
+	}
+	return seed, nil
+}
+
 // Models 返回本系统负责的持久化模型（模型清单唯一来源）。
 func Models() []interface{} {
 	return []interface{}{
@@ -166,6 +324,8 @@ func Models() []interface{} {
 		&model.RolePermission{},
 		&model.UserRole{},
 		&model.UserPermission{},
+		&model.IssuedTicket{},
+		&model.Revocation{},
 	}
 }
 
