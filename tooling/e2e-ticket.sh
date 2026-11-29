@@ -198,6 +198,47 @@ check "标明了代谁操作" "u-42" "$(printf '%s' "$ISSUE_BODY" | jget "d['dat
 # 令牌 2 小时 → 12 小时的默认值必须被钳到「令牌剩余 - 60 秒」。
 check "有效期被令牌剩余钳制" "token_remaining" "$(printf '%s' "$ISSUE_BODY" | jget "d['data']['ttl_clamped_by']")"
 
+echo "== 4b. 审计（控制平面不能只写不读） =="
+# 没有这一段，票据记录就只存在于数据库里 —— 要回答「这张票谁换的、还活着吗」
+# 只能连库。审计接口的价值一半在「能看」，一半在「只能看自己的」。
+AUDIT_SELF="$(curl -s "$BASE_PERM/api/ticket/audit?limit=5" -H 'Authorization: Bearer agent-token')"
+check "自己能看到刚签的票" "1" "$(printf '%s' "$AUDIT_SELF" | jget "len(d['data']['items'])")"
+check "审计里的主体是 agent" "agent-cli-e2e" \
+  "$(printf '%s' "$AUDIT_SELF" | jget "d['data']['items'][0]['subject_id']")"
+check "审计里标明了代谁" "u-42" \
+  "$(printf '%s' "$AUDIT_SELF" | jget "d['data']['items'][0]['on_behalf_of']")"
+check "未撤销的票 revoked=false" "false" \
+  "$(printf '%s' "$AUDIT_SELF" | jget "d['data']['items'][0]['revoked']")"
+check "只有一页时不给游标" "0" "$(printf '%s' "$AUDIT_SELF" | jget "d['data']['next_before_id']")"
+# 能力原文要能直接被 `--cap` 复用（与 CLI 的语法同一套）。
+contains "能力原文可直接复用" "note:read?created_after=-30d" \
+  "$(printf '%s' "$AUDIT_SELF" | jget "d['data']['items'][0]['capabilities']")"
+
+# bob 的令牌看不到 alice 的票。这一条是审计的全部意义所在。
+AUDIT_OTHER="$(curl -s "$BASE_PERM/api/ticket/audit" -H 'Authorization: Bearer other-token')"
+check "看不见别人的票" "0" "$(printf '%s' "$AUDIT_OTHER" | jget "len(d['data']['items'])")"
+
+# 查全部需要 ticket:read（Permission 侧命名空间），alice 没有。
+AUDIT_ALL_CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_PERM/api/ticket/audit?all=1" \
+  -H 'Authorization: Bearer agent-token')"
+check "查全部需要 ticket:read" "403" "$AUDIT_ALL_CODE"
+
+# 时间过滤：把 since 设到很远的未来 → 一条都不该有。
+# 这条同时证明 query 参数真的被读进去了（不是被忽略后返回全部）。
+AUDIT_FUTURE="$(curl -s "$BASE_PERM/api/ticket/audit?since_issued_at=4000000000" \
+  -H 'Authorization: Bearer agent-token')"
+check "since_issued_at 过滤生效" "0" "$(printf '%s' "$AUDIT_FUTURE" | jget "len(d['data']['items'])")"
+
+# 参数类型错由框架挡下（400），不是进了我们代码才炸成 500。
+AUDIT_BAD_CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_PERM/api/ticket/audit?limit=abc" \
+  -H 'Authorization: Bearer agent-token')"
+check "limit 非数字返回 400" "400" "$AUDIT_BAD_CODE"
+
+# 没带令牌 → 401。与「跳过框架鉴权」不矛盾：跳过的是框架那套 HS256 中间件，
+# 端点自己在控制器里核验 SSO 令牌。
+AUDIT_NOAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_PERM/api/ticket/audit")"
+check "审计缺令牌返回 401" "401" "$AUDIT_NOAUTH_CODE"
+
 echo "== 5. Rust 侧验签 =="
 # 默认 `--offline`：本机 cargo 缓存是热的，且不希望这一步因为网络抖动变红。
 # 干净的 CI runner 上没有缓存，先 `cargo fetch` 再传 CARGO_FLAGS="" 覆盖。
@@ -315,6 +356,17 @@ BOB_TICKET="$(printf '%s' "$BOB_BODY" | jget "d['data']['ticket']")"
 BOB_STILL="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" --ticket "$BOB_TICKET" \
   --as u-99 search 笔记)"
 check "撤销一张不影响另一张" "true" "$(printf '%s' "$BOB_STILL" | jget "d['ok']")"
+
+# 审计要跟着变：撤销之后同一条记录必须标成已撤销，并带上谁撤的、为什么。
+# 数据平面读到的是文件，审计读到的是库 —— 两条路径必须一致，否则运维会
+# 看到「文件里撤了、审计说还活着」这种没法判断谁错的状态。
+AUDIT_AFTER="$(curl -s "$BASE_PERM/api/ticket/audit" -H 'Authorization: Bearer agent-token')"
+check "撤销后审计标记 revoked" "true" \
+  "$(printf '%s' "$AUDIT_AFTER" | jget "d['data']['items'][0]['revoked']")"
+check "审计记下撤销原因" "e2e 撤销" \
+  "$(printf '%s' "$AUDIT_AFTER" | jget "d['data']['items'][0]['revoke_reason']")"
+check "审计记下撤销者" "u-42" \
+  "$(printf '%s' "$AUDIT_AFTER" | jget "d['data']['items'][0]['revoked_by']")"
 
 rm_file() { # 单个文件删除。理由同 cleanup：本机 rm 会被钩子拦且返回 0。
   python3 -c "import os,sys; os.remove(sys.argv[1])" "$1"

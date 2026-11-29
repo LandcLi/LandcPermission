@@ -32,6 +32,9 @@ type TicketController interface {
 	// PublicKey 取签发公钥。不需要令牌 —— 公钥本来就是公开信息，
 	// 而且数据平面在配 `--pubkey` 时就要拿到它。
 	PublicKey(ctx *gin.Context, req *v1.PublicKeyRequest) (*v1.PublicKeyResponse, error)
+
+	// Audit 查签发记录。默认只看自己的票；查全部需要 `ticket:read` 权限。
+	Audit(ctx *gin.Context, req *v1.AuditRequest) (*v1.AuditResponse, error)
 }
 
 // TicketGateway 是票据控制器的服务网关。

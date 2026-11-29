@@ -84,6 +84,24 @@ type TicketService interface {
 	// PublicKey 返回签发公钥（hex）。数据平面用它验签。
 	PublicKey() (string, error)
 
+	// Audit 查签发记录（含撤销状态）。
+	//
+	// # 为什么需要它
+	//
+	// 没有这个接口，控制平面是**只能写不能读**的：票签出去了、撤销了，记录都在
+	// 库里，但要回答「这张票谁换的」「我上周给 agent 开了多久的权限」只能连数据库。
+	// 一个不可观测的授权服务，出事时第一反应是「先关掉它」。
+	//
+	// # 谁能看谁
+	//
+	//   - 不带参数 → 只看自己：`u-<我>` 或 `agent-<我的 client_id>` 换出的票
+	//   - all=true 或指定别人的 subject → 需要 `ticket:read` 权限（Permission 侧命名空间）
+	//
+	// `ticket:read` 是 Permission 自己资源表里的名字，**不是**票协议内的能力
+	// （协议白名单只有 note/notebook/folder/task/task_list，申请 `ticket:read`
+	// 的票会被协议层拒）。同一个词在两个命名空间里，读代码时别串。
+	Audit(ctx context.Context, token string, q AuditQuery) (*AuditResult, error)
+
 	// ExportRevocations 把撤销表导出到配置的路径，返回导出条数。
 	// Revoke 内部会调用它；单独暴露是为了「库被外部改过之后手工重建文件」。
 	ExportRevocations() (string, error)
@@ -132,6 +150,53 @@ type RevokeResult struct {
 	Exported string
 	// RevocationCount 是撤销表当前总条数。
 	RevocationCount int
+}
+
+// AuditQuery 是审计查询入参。
+type AuditQuery struct {
+	// All 为 true 表示查全部（需要 ticket:read 权限）。
+	All bool
+	// Subject 非空表示只看该主体（`u-<id>` 或 `agent-<client_id>`）。
+	// 指向别人时同样需要 ticket:read。
+	Subject string
+	// BeforeID 是分页游标（上一页最后一条的 id）；0 表示第一页。
+	BeforeID uint
+	// SinceIssuedAt 是时间过滤（unix 秒），0 表示不限。
+	SinceIssuedAt int64
+	// Limit 是每页条数；0 用默认值，超过上限会被钳制。
+	Limit int
+}
+
+// AuditItem 是一条签发记录的对外形状。
+type AuditItem struct {
+	Nonce         string
+	SubjectKind   string
+	SubjectID     string
+	OnBehalfOf    string
+	Capabilities  string
+	IssuedAt      int64
+	ExpiresAt     int64 // 0 表示长期票
+	CallerTokenFP string
+
+	// Revoked 与其后的字段来自撤销表。未撤销时 RevokedAt 为 0。
+	//
+	// 合成一条记录而不是要求调用方自己 join：审计要回答的第一个问题
+	// 永远是「这张票现在还活着吗」，把这个问题留给调用方去拼是设计上的偷懒。
+	Revoked      bool
+	RevokedAt    int64
+	RevokedBy    string
+	RevokeReason string
+}
+
+// AuditResult 是审计结果。
+type AuditResult struct {
+	Items []AuditItem
+	// NextBeforeID 是下一页游标；0 表示没有更多。
+	//
+	// 注意：返回「恰好一页」时也可能给出非零游标（此时下一页为空）。
+	// 不为此多查一条：那是为了省掉一次空请求，代价是让「有没有下一页」
+	// 变成一个可能撒谎的字段 —— 而空页本身是准确的。
+	NextBeforeID uint
 }
 
 // 票据服务的错误分类。控制器靠 errors.Is 映射状态码。
@@ -210,5 +275,9 @@ func (unconfiguredTicket) Revoke(context.Context, string, RevokeRequest) (*Revok
 }
 
 func (unconfiguredTicket) PublicKey() (string, error) { return "", ErrTicketNotConfigured }
+
+func (unconfiguredTicket) Audit(context.Context, string, AuditQuery) (*AuditResult, error) {
+	return nil, ErrTicketNotConfigured
+}
 
 func (unconfiguredTicket) ExportRevocations() (string, error) { return "", ErrTicketNotConfigured }

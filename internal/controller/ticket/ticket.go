@@ -92,6 +92,46 @@ func (c *ticketControllerImpl) PublicKey(ctx *gin.Context, _ *v1.PublicKeyReques
 	return &v1.PublicKeyResponse{PublicKey: key, Algorithm: "ed25519"}, nil
 }
 
+func (c *ticketControllerImpl) Audit(ctx *gin.Context, req *v1.AuditRequest) (*v1.AuditResponse, error) {
+	token, err := bearerToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := service.GetTicketService().Audit(ctx.Request.Context(), token, service.AuditQuery{
+		All:           req.All,
+		Subject:       strings.TrimSpace(req.Subject),
+		BeforeID:      req.BeforeID,
+		SinceIssuedAt: req.SinceIssuedAt,
+		Limit:         req.Limit,
+	})
+	if err != nil {
+		return nil, mapErr(err)
+	}
+
+	out := &v1.AuditResponse{
+		Items:        make([]v1.AuditItemResponse, 0, len(res.Items)),
+		NextBeforeID: res.NextBeforeID,
+	}
+	for _, it := range res.Items {
+		out.Items = append(out.Items, v1.AuditItemResponse{
+			Nonce:         it.Nonce,
+			SubjectKind:   it.SubjectKind,
+			SubjectID:     it.SubjectID,
+			OnBehalfOf:    it.OnBehalfOf,
+			Capabilities:  it.Capabilities,
+			IssuedAt:      it.IssuedAt,
+			ExpiresAt:     it.ExpiresAt,
+			CallerTokenFP: it.CallerTokenFP,
+			Revoked:       it.Revoked,
+			RevokedAt:     it.RevokedAt,
+			RevokedBy:     it.RevokedBy,
+			RevokeReason:  it.RevokeReason,
+		})
+	}
+	return out, nil
+}
+
 // bearerToken 从 Authorization 头取出 Bearer 令牌。
 //
 // 不复用框架中间件的解析：那套中间件用的是本服务自己的 HS256 密钥，

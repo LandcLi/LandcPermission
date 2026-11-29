@@ -244,8 +244,156 @@ func (s *ticketServiceImpl) Revoke(ctx context.Context, token string, req servic
 	}, nil
 }
 
-// ExportRevocations 把全部已撤销 nonce 重写成文件。
-//
+// 审计权限点。这是 Permission 自己资源表里的名字，**不是票协议内的能力** ——
+// 协议白名单只有 note/notebook/folder/task/task_list。同一个词在两处出现，
+// 但申请 `ticket:read` 的票会被协议层拒，二者互不相干。
+const (
+	auditResource = "ticket"
+	auditAction   = "read"
+)
+
+// 审计分页的默认与上限。
+const (
+	defaultAuditLimit = 50
+	maxAuditLimit     = 200
+)
+
+func (s *ticketServiceImpl) Audit(ctx context.Context, token string, q service.AuditQuery) (*service.AuditResult, error) {
+	if err := s.Ready(); err != nil {
+		return nil, err
+	}
+
+	who, err := s.verifier.Verify(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+
+	// 自己名下的两个身份：直接用 CLI 换票记成 user，经客户端换票记成 agent。
+	// 两者都算「我的票」—— 只认其中一个，会让「用 agent 换的票自己看不见」，
+	// 而那恰恰是最常见的情形。
+	self := fmt.Sprintf("u-%d", who.UserID)
+	ownIDs := []string{self}
+	if who.ClientID != "" {
+		ownIDs = append(ownIDs, "agent-"+who.ClientID)
+	}
+
+	subject := strings.TrimSpace(q.Subject)
+	if q.All && subject != "" {
+		// 语义冲突：一个说「全都要」，一个说「只要这一个」。
+		// 让其中一个静默生效，会让调用方以为过滤条件起了作用 —— 审计里这很危险。
+		return nil, fmt.Errorf("%w: all 与 subject 不能同时指定", service.ErrTicketBadRequest)
+	}
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = defaultAuditLimit
+	}
+	if limit > maxAuditLimit {
+		limit = maxAuditLimit
+	}
+
+	// 可见范围。
+	//
+	// scopeIDs 为 nil 表示不限制（看全部）。只有两种路径能到那里：
+	// all=true，或指定了一个不属于自己的 subject —— 两者都要 ticket:read。
+	var scopeIDs []string
+	if subject != "" {
+		if !containsStr(ownIDs, subject) {
+			if err := s.assertCanReadAll(who.UserID); err != nil {
+				return nil, err
+			}
+		}
+		scopeIDs = []string{subject}
+	} else if !q.All {
+		scopeIDs = ownIDs
+	} else if err := s.assertCanReadAll(who.UserID); err != nil {
+		return nil, err
+	}
+
+	since := q.SinceIssuedAt
+	if since < 0 {
+		since = 0
+	}
+
+	rows, err := s.store.ListIssued(dao.TicketQuery{
+		SubjectIDs:    scopeIDs,
+		BeforeID:      q.BeforeID,
+		SinceIssuedAt: since,
+		Limit:         limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	nonces := make([]string, 0, len(rows))
+	for _, r := range rows {
+		nonces = append(nonces, r.Nonce)
+	}
+	revoked, err := s.store.RevocationsByNonces(nonces)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &service.AuditResult{Items: make([]service.AuditItem, 0, len(rows))}
+	for _, r := range rows {
+		item := service.AuditItem{
+			Nonce:         r.Nonce,
+			SubjectKind:   r.SubjectKind,
+			SubjectID:     r.SubjectID,
+			OnBehalfOf:    r.OnBehalfOf,
+			Capabilities:  r.Capabilities,
+			IssuedAt:      r.IssuedAt,
+			CallerTokenFP: r.CallerTokenFP,
+		}
+		if r.ExpiresAt != nil {
+			item.ExpiresAt = *r.ExpiresAt
+		}
+		if rv, ok := revoked[r.Nonce]; ok {
+			item.Revoked = true
+			item.RevokedAt = rv.RevokedAt.Unix()
+			item.RevokedBy = rv.RevokedBy
+			item.RevokeReason = rv.Reason
+		}
+		out.Items = append(out.Items, item)
+	}
+
+	// 游标只在一页可能没取完时给。`== limit` 就认为可能还有：
+	// 精确判断要多查一条，不值得 —— 多给一次空页是准确的，猜错才是问题。
+	if len(rows) == limit && len(rows) > 0 {
+		out.NextBeforeID = rows[len(rows)-1].ID
+	}
+	return out, nil
+}
+
+// assertCanReadAll 判定调用方是否有「看所有人的票」的权限。
+func (s *ticketServiceImpl) assertCanReadAll(userID uint) error {
+	results, err := s.perms.CheckPermissions(userID, []model.PermissionCheck{
+		{Resource: auditResource, Action: auditAction},
+	})
+	if err != nil {
+		// 判定失败不能当成「没有权限」放行，也不能当成「没权限」拒绝 ——
+		// 前者是越权，后者会让数据库抖动表现成「突然看不了审计」。
+		// 原样返回，由控制器落到 500，让运维看到真因。
+		return fmt.Errorf("审计权限判定失败: %w", err)
+	}
+	for _, r := range results {
+		if r.Resource == auditResource && r.Action == auditAction && r.Allowed {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: 查看全部票据需要 %s:%s 权限", service.ErrTicketForbidden, auditResource, auditAction)
+}
+
+func containsStr(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ExportRevocations 把全部已撤销 nonce 重写成文件。//
 // # 为什么全量重写而不是追加
 //
 // 追加会漏：库被外部清理过、或某次导出失败后，文件与库就不一致了，

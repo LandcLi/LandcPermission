@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,10 +27,21 @@ import (
 type fakeIdentity struct {
 	id  *service.CallerIdentity
 	err error
+
+	// byToken 按令牌返回不同身份。审计用例必须区分「A 的令牌」与「B 的令牌」——
+	// 那正是「看不见别人的票」这条断言的全部意义。
+	// 未命中时回落到 id，现有用例都只用一个身份，不需要改。
+	byToken map[string]*service.CallerIdentity
 }
 
-func (f fakeIdentity) Verify(context.Context, string) (*service.CallerIdentity, error) {
-	return f.id, f.err
+func (f fakeIdentity) Verify(_ context.Context, token string) (*service.CallerIdentity, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if who, ok := f.byToken[token]; ok {
+		return who, nil
+	}
+	return f.id, nil
 }
 
 // fakePerms 只实现批量判定，并记录被调用次数 ——
@@ -69,6 +81,12 @@ func bytes32(b byte) []byte {
 // setupTicket 用临时 SQLite + 假身份 + 假权限装配票据服务。
 func setupTicket(t *testing.T, perms *fakePerms, id *service.CallerIdentity) (revocationFile string) {
 	t.Helper()
+	return setupTicketWith(t, perms, fakeIdentity{id: id})
+}
+
+// setupTicketWith 允许传入自带 byToken 的自省器（审计用例要多身份）。
+func setupTicketWith(t *testing.T, perms *fakePerms, verifier service.IdentityVerifier) (revocationFile string) {
+	t.Helper()
 	setupSQLiteEnv(t)
 
 	// 清空票据两张表。
@@ -85,7 +103,7 @@ func setupTicket(t *testing.T, perms *fakePerms, id *service.CallerIdentity) (re
 	revocationFile = filepath.ToSlash(filepath.Join(dir, "revocations.txt"))
 
 	if err := ticketsvc.Configure(
-		fakeIdentity{id: id},
+		verifier,
 		perms,
 		dao.GetTicketDAO(),
 		service.TicketOptions{
@@ -540,3 +558,298 @@ func TestPublicKeyMatchesSeed(t *testing.T) {
 
 // nowSecs 与票里的时间单位一致（unix 秒）。
 func nowSecs() int64 { return time.Now().Unix() }
+
+// ---------------- 审计 ----------------
+
+// alice 与 bob 两个身份。审计的核心断言是「A 看不见 B 的票」，
+// 所以必须能在一套装配里同时存在两个令牌。
+func identAlice() *service.CallerIdentity {
+	return &service.CallerIdentity{UserID: 42, Username: "alice", ExpiresAt: 4000000000}
+}
+
+func identBob() *service.CallerIdentity {
+	return &service.CallerIdentity{UserID: 99, Username: "bob", ExpiresAt: 4000000000}
+}
+
+func auditOnce(t *testing.T, token string, q service.AuditQuery) *service.AuditResult {
+	t.Helper()
+	res, err := service.GetTicketService().Audit(context.Background(), token, q)
+	if err != nil {
+		t.Fatalf("Audit(%s, %+v): %v", token, q, err)
+	}
+	return res
+}
+
+func TestAuditShowsOwnTicketsOnly(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	setupTicketWith(t, perms, fakeIdentity{byToken: map[string]*service.CallerIdentity{
+		"tok-a": identAlice(),
+		"tok-b": identBob(),
+	}})
+
+	for i := 0; i < 2; i++ {
+		if _, err := service.GetTicketService().Issue(context.Background(), "tok-a", service.IssueRequest{
+			Capabilities: sampleCaps(),
+		}); err != nil {
+			t.Fatalf("alice 签第 %d 张: %v", i+1, err)
+		}
+	}
+	if _, err := service.GetTicketService().Issue(context.Background(), "tok-b", service.IssueRequest{
+		Capabilities: sampleCaps(),
+	}); err != nil {
+		t.Fatalf("bob 签票: %v", err)
+	}
+
+	alice := auditOnce(t, "tok-a", service.AuditQuery{})
+	if len(alice.Items) != 2 {
+		t.Fatalf("alice 应看到自己的 2 张票，实际 %d", len(alice.Items))
+	}
+	for _, it := range alice.Items {
+		if it.SubjectID != "u-42" {
+			t.Errorf("alice 的审计里混进了别人的票: %+v", it)
+		}
+	}
+
+	bob := auditOnce(t, "tok-b", service.AuditQuery{})
+	if len(bob.Items) != 1 {
+		t.Fatalf("bob 应只看到自己的 1 张票，实际 %d", len(bob.Items))
+	}
+	if bob.Items[0].SubjectID != "u-99" {
+		t.Errorf("bob 看到的是别人的票: %+v", bob.Items[0])
+	}
+}
+
+// 用户用 CLI（令牌没有 client_id）查审计时，也要能看到自己 agent 换的票。
+//
+// 这条守的是 DAO 那句 `subject_id IN ? OR on_behalf_of IN ?`：
+// 只查 subject_id 的话，agent 票的 subject_id 是 `agent-xxx`，用户永远看不见 ——
+// 而 agent 换票恰恰是最常见的用法。
+func TestAuditByUserSeesOwnAgentTickets(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	agentID := identAlice()
+	agentID.ClientID = "cli-abc"
+	setupTicketWith(t, perms, fakeIdentity{byToken: map[string]*service.CallerIdentity{
+		"tok-user":  identAlice(),
+		"tok-agent": agentID,
+	}})
+
+	if _, err := service.GetTicketService().Issue(context.Background(), "tok-agent", service.IssueRequest{
+		Capabilities: sampleCaps(),
+	}); err != nil {
+		t.Fatalf("agent 签票: %v", err)
+	}
+
+	res := auditOnce(t, "tok-user", service.AuditQuery{})
+	if len(res.Items) != 1 {
+		t.Fatalf("应看到 agent 代自己换的 1 张票，实际 %d", len(res.Items))
+	}
+	it := res.Items[0]
+	if it.SubjectID != "agent-cli-abc" || it.OnBehalfOf != "u-42" {
+		t.Errorf("主体不对: %+v", it)
+	}
+}
+
+func TestAuditAllRequiresTicketRead(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	setupTicketWith(t, perms, fakeIdentity{byToken: map[string]*service.CallerIdentity{
+		"tok-a": identAlice(),
+	}})
+
+	if _, err := service.GetTicketService().Issue(context.Background(), "tok-a", service.IssueRequest{
+		Capabilities: sampleCaps(),
+	}); err != nil {
+		t.Fatalf("签票: %v", err)
+	}
+
+	_, err := service.GetTicketService().Audit(context.Background(), "tok-a", service.AuditQuery{All: true})
+	if !errors.Is(err, service.ErrTicketForbidden) {
+		t.Fatalf("没有 ticket:read 时应返回 ErrTicketForbidden，实际: %v", err)
+	}
+	// 报错要指出缺的是哪个权限点，否则运维不知道该去申请什么。
+	if !strings.Contains(err.Error(), "ticket:read") {
+		t.Errorf("报错应点名 ticket:read，实际: %v", err)
+	}
+}
+
+func TestAuditAllWithPermissionSeesEveryone(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true, "ticket:read": true}}
+	setupTicketWith(t, perms, fakeIdentity{byToken: map[string]*service.CallerIdentity{
+		"tok-a": identAlice(),
+		"tok-b": identBob(),
+	}})
+
+	for _, tok := range []string{"tok-a", "tok-b"} {
+		if _, err := service.GetTicketService().Issue(context.Background(), tok, service.IssueRequest{
+			Capabilities: sampleCaps(),
+		}); err != nil {
+			t.Fatalf("%s 签票: %v", tok, err)
+		}
+	}
+
+	res := auditOnce(t, "tok-a", service.AuditQuery{All: true})
+	if len(res.Items) != 2 {
+		t.Fatalf("有 ticket:read 时应看到 2 张票，实际 %d", len(res.Items))
+	}
+	seen := map[string]bool{}
+	for _, it := range res.Items {
+		seen[it.SubjectID] = true
+	}
+	if !seen["u-42"] || !seen["u-99"] {
+		t.Errorf("应同时含两个主体，实际: %v", seen)
+	}
+}
+
+func TestAuditSubjectOfOthersRequiresPermission(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	setupTicketWith(t, perms, fakeIdentity{byToken: map[string]*service.CallerIdentity{
+		"tok-a": identAlice(),
+	}})
+
+	_, err := service.GetTicketService().Audit(context.Background(), "tok-a",
+		service.AuditQuery{Subject: "u-99"})
+	if !errors.Is(err, service.ErrTicketForbidden) {
+		t.Fatalf("查别人的 subject 需要 ticket:read，实际: %v", err)
+	}
+
+	// 查自己的 subject 不需要额外权限。
+	if _, err := service.GetTicketService().Audit(context.Background(), "tok-a",
+		service.AuditQuery{Subject: "u-42"}); err != nil {
+		t.Errorf("查自己的 subject 不该被拦: %v", err)
+	}
+}
+
+func TestAuditRejectsAllWithSubject(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true, "ticket:read": true}}
+	setupTicketWith(t, perms, fakeIdentity{byToken: map[string]*service.CallerIdentity{
+		"tok-a": identAlice(),
+	}})
+
+	// all 与 subject 语义冲突。让其中一个静默生效，调用方会以为过滤条件起了作用 ——
+	// 在审计里这比报错危险得多。
+	_, err := service.GetTicketService().Audit(context.Background(), "tok-a",
+		service.AuditQuery{All: true, Subject: "u-42"})
+	if !errors.Is(err, service.ErrTicketBadRequest) {
+		t.Fatalf("应返回 ErrTicketBadRequest，实际: %v", err)
+	}
+}
+
+func TestAuditMarksRevoked(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	setupTicket(t, perms, defaultIdentity())
+
+	issued, err := service.GetTicketService().Issue(context.Background(), "tok", service.IssueRequest{
+		Capabilities: sampleCaps(),
+	})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if _, err := service.GetTicketService().Revoke(context.Background(), "tok", service.RevokeRequest{
+		Nonce:  issued.Nonce,
+		Reason: "测试撤销",
+	}); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	res := auditOnce(t, "tok", service.AuditQuery{})
+	if len(res.Items) != 1 {
+		t.Fatalf("应有 1 条记录，实际 %d", len(res.Items))
+	}
+	it := res.Items[0]
+	if !it.Revoked {
+		t.Fatal("刚撤销的票在审计里必须标成已撤销 —— 否则审计回答不了「它还活着吗」")
+	}
+	if it.RevokedBy != "u-42" || it.RevokeReason != "测试撤销" {
+		t.Errorf("撤销信息不全: by=%q reason=%q", it.RevokedBy, it.RevokeReason)
+	}
+	if it.RevokedAt == 0 {
+		t.Error("撤销时间不该是 0")
+	}
+}
+
+// 游标用 id 而不是 issued_at：同一秒签的票必须能一张不漏地翻完。
+//
+// 这条是「按时间做游标」那个方案的直接反证：换成一秒一页还能碰巧过，
+// 所以下面把 5 张票全挤在同一秒里签，再用 limit=2 翻完。
+func TestAuditCursorDoesNotSkipSameSecond(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	setupTicket(t, perms, defaultIdentity())
+
+	const total = 5
+	want := make(map[string]bool, total)
+	for i := 0; i < total; i++ {
+		res, err := service.GetTicketService().Issue(context.Background(), "tok", service.IssueRequest{
+			Capabilities: sampleCaps(),
+		})
+		if err != nil {
+			t.Fatalf("签第 %d 张: %v", i+1, err)
+		}
+		want[res.Nonce] = true
+	}
+
+	got := map[string]bool{}
+	var cursor uint
+	for page := 0; page < 10; page++ {
+		res := auditOnce(t, "tok", service.AuditQuery{Limit: 2, BeforeID: cursor})
+		for _, it := range res.Items {
+			if got[it.Nonce] {
+				t.Fatalf("翻页出现重复记录 %s —— 游标算错了", it.Nonce)
+			}
+			got[it.Nonce] = true
+		}
+		if res.NextBeforeID == 0 {
+			break
+		}
+		cursor = res.NextBeforeID
+	}
+
+	if len(got) != total {
+		t.Fatalf("翻完应得 %d 条，实际 %d（漏了 %d 条）", total, len(got), total-len(got))
+	}
+	for n := range want {
+		if !got[n] {
+			t.Errorf("漏掉了 %s", n)
+		}
+	}
+}
+
+func TestAuditClampsLimit(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	setupTicket(t, perms, defaultIdentity())
+
+	// 直接写库而不是签 205 张票：本用例验的是分页上限，不是签发。
+	const total = 205
+	for i := 0; i < total; i++ {
+		if err := dao.GetTicketDAO().RecordIssue(&model.IssuedTicket{
+			Nonce:        fmt.Sprintf("audit-nonce-%03d", i),
+			SubjectKind:  ticketlib.KindUser,
+			SubjectID:    "u-42",
+			Capabilities: "note:read",
+			IssuedAt:     nowSecs(),
+		}); err != nil {
+			t.Fatalf("写第 %d 条: %v", i, err)
+		}
+	}
+
+	res := auditOnce(t, "tok", service.AuditQuery{Limit: 10000})
+	if len(res.Items) != 200 {
+		t.Fatalf("limit 应被钳到 200，实际返回 %d 条", len(res.Items))
+	}
+	if res.NextBeforeID == 0 {
+		t.Error("还有下一页却没给游标")
+	}
+
+	// 负数/0 用默认值，且不该报错。
+	if r := auditOnce(t, "tok", service.AuditQuery{Limit: 0}); len(r.Items) != 50 {
+		t.Errorf("limit=0 应取默认 50，实际 %d", len(r.Items))
+	}
+}
+
+func TestAuditRequiresIdentity(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{}}
+	setupTicketWith(t, perms, fakeIdentity{err: service.ErrIdentityInvalid})
+
+	_, err := service.GetTicketService().Audit(context.Background(), "bad", service.AuditQuery{})
+	if !errors.Is(err, service.ErrIdentityInvalid) {
+		t.Fatalf("无有效身份时应返回 ErrIdentityInvalid，实际: %v", err)
+	}
+}

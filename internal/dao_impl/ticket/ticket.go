@@ -76,6 +76,54 @@ func (d *ticketDAOImpl) AllRevokedNonces() ([]string, error) {
 	return out, nil
 }
 
+// defaultAuditLimit 是一页的默认条数。
+const defaultAuditLimit = 50
+
+func (d *ticketDAOImpl) ListIssued(q dao.TicketQuery) ([]model.IssuedTicket, error) {
+	tx := db.GetDB().Model(&model.IssuedTicket{})
+
+	if len(q.SubjectIDs) > 0 {
+		// subject_id 与 on_behalf_of 是两个方向：用户自己换的票记在 subject_id，
+		// agent 换的票记在 on_behalf_of。查「我的票」必须两个方向都算上，
+		// 否则用 CLI 换的票能看见、用 agent 换的票看不见 —— 而后者才是常态。
+		tx = tx.Where("subject_id IN ? OR on_behalf_of IN ?", q.SubjectIDs, q.SubjectIDs)
+	}
+	if q.BeforeID > 0 {
+		tx = tx.Where("id < ?", q.BeforeID)
+	}
+	if q.SinceIssuedAt > 0 {
+		tx = tx.Where("issued_at >= ?", q.SinceIssuedAt)
+	}
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = defaultAuditLimit
+	}
+
+	var rows []model.IssuedTicket
+	// id desc 而非 issued_at desc：两者顺序基本一致（自增主键按插入顺序），
+	// 但 id 唯一、issued_at 不唯一 —— 分页要稳定就得以唯一列排序。
+	if err := tx.Order("id desc").Limit(limit).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (d *ticketDAOImpl) RevocationsByNonces(nonces []string) (map[string]model.Revocation, error) {
+	out := make(map[string]model.Revocation, len(nonces))
+	if len(nonces) == 0 {
+		return out, nil
+	}
+	var rows []model.Revocation
+	if err := db.GetDB().Where("nonce IN ?", nonces).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.Nonce] = r
+	}
+	return out, nil
+}
+
 // 让「记录不存在」的判定不依赖调用方 import gorm。
 var errNotFound = gorm.ErrRecordNotFound
 

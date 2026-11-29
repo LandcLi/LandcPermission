@@ -130,6 +130,7 @@ func ticketEndpointPaths() []string {
 		&ticketv1.IssueTicketRequest{},
 		&ticketv1.RevokeTicketRequest{},
 		&ticketv1.PublicKeyRequest{},
+		&ticketv1.AuditRequest{},
 	}
 	out := make([]string, 0, len(reqs))
 	for _, req := range reqs {

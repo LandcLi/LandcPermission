@@ -94,3 +94,58 @@ type PublicKeyResponse struct {
 	// Algorithm 固定 "ed25519"，便于将来换算法时调用方能分辨。
 	Algorithm string `json:"algorithm"`
 }
+
+// AuditRequest 查签发记录。
+//
+// # 为什么用 GET + query 而不是 POST + JSON
+//
+// 这是只读查询，GET 可被 curl / 浏览器直接打开、可缓存、可在日志里完整复现。
+// 审计是出事时第一个要用的东西，少一步「拼一个 JSON body」都是好的。
+//
+// # 为什么游标是 before_id 而不是时间
+//
+// 同一秒签多张票很正常（脚本批量换票）。按 issued_at 做游标会把这批同秒记录
+// 整批跳过或重复 —— 分页在审计里漏数据，比不能分页严重得多。
+// id 自增且唯一，顺序与签发顺序一致，是天然稳定的游标。
+type AuditRequest struct {
+	meta.Meta `path:"/api/ticket/audit" method:"GET"`
+
+	// All 为 true 查全部；需要 `ticket:read` 权限（Permission 侧命名空间）。
+	All bool `json:"all" source:"query"`
+	// Subject 只看某个主体（`u-<id>` / `agent-<client_id>`）。
+	// 指向别人时同样需要 `ticket:read`。与 all 同时给会 400。
+	Subject string `json:"subject" source:"query"`
+	// BeforeID 是分页游标：传上一页的 next_before_id。
+	BeforeID uint `json:"before_id" source:"query"`
+	// SinceIssuedAt 只看该时刻（unix 秒）之后签发的票。
+	SinceIssuedAt int64 `json:"since_issued_at" source:"query"`
+	// Limit 每页条数，默认 50，上限 200（超了被钳制，不会报错）。
+	Limit int `json:"limit" source:"query"`
+}
+
+// AuditItemResponse 是一条签发记录。
+type AuditItemResponse struct {
+	Nonce         string `json:"nonce"`
+	SubjectKind   string `json:"subject_kind"`
+	SubjectID     string `json:"subject_id"`
+	OnBehalfOf    string `json:"on_behalf_of,omitempty"`
+	Capabilities  string `json:"capabilities"`
+	IssuedAt      int64  `json:"issued_at"`
+	ExpiresAt     int64  `json:"expires_at"`
+	CallerTokenFP string `json:"caller_token_fp,omitempty"`
+
+	// Revoked 与其后的字段来自撤销表。审计要回答的第一个问题永远是
+	// 「这张票现在还活着吗」—— 让调用方自己去 join 撤销表是设计上的偷懒。
+	Revoked      bool   `json:"revoked"`
+	RevokedAt    int64  `json:"revoked_at,omitempty"`
+	RevokedBy    string `json:"revoked_by,omitempty"`
+	RevokeReason string `json:"revoke_reason,omitempty"`
+}
+
+// AuditResponse 是审计结果。
+type AuditResponse struct {
+	Items []AuditItemResponse `json:"items"`
+	// NextBeforeID 为 0 表示没有更多。非零时也可能下一页为空
+	// （恰好一页的边界情形）—— 空页是准确的，猜「有没有下一页」才会错。
+	NextBeforeID uint `json:"next_before_id"`
+}
