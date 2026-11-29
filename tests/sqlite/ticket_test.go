@@ -306,6 +306,58 @@ func TestIssueRejectsDuplicateNonce(t *testing.T) {
 	}
 }
 
+// ---------------- 审计 ----------------
+
+// 签发记录要能回答「这些票是不是同一次登录换的」。
+//
+// 盯两件事：
+//
+//	① 指纹**真的写进去了** —— 这个字段曾经存在、有注释、有 gorm tag，但从来没人填，
+//	   与 D028 删掉的那两个死枚举同源：写了不生效比没写更坏；
+//	② 存的是指纹、不是令牌原文 —— 审计表里不该躺着仍然有效的凭据（同「不存票原文」）。
+//
+// SSO 的 `/auth/introspect` 不返回 jti，所以这个值只能自己算，这也解释了
+// 为什么它不是「取自 SSO 的令牌 id」。
+func TestIssueRecordsTokenFingerprint(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	setupTicket(t, perms, defaultIdentity())
+
+	issue := func(tok string) *model.IssuedTicket {
+		t.Helper()
+		res, err := service.GetTicketService().Issue(context.Background(), tok, service.IssueRequest{
+			Capabilities: sampleCaps(),
+		})
+		if err != nil {
+			t.Fatalf("Issue(%q): %v", tok, err)
+		}
+		rec, err := dao.GetTicketDAO().GetIssued(res.Nonce)
+		if err != nil {
+			t.Fatalf("GetIssued(%s): %v", res.Nonce, err)
+		}
+		return rec
+	}
+
+	a1 := issue("token-A")
+	a2 := issue("token-A")
+	b := issue("token-B")
+
+	if len(a1.CallerTokenFP) != 16 {
+		t.Fatalf("指纹应是 16 个 hex（sha256 前 8 字节），实际 %q", a1.CallerTokenFP)
+	}
+	if _, err := hex.DecodeString(a1.CallerTokenFP); err != nil {
+		t.Errorf("指纹应是 hex，实际 %q", a1.CallerTokenFP)
+	}
+	if strings.Contains(a1.CallerTokenFP, "token-A") || a1.CallerTokenFP == "token-A" {
+		t.Errorf("存进去的是令牌原文（%q）——审计表里不该有可用凭据", a1.CallerTokenFP)
+	}
+	if a1.CallerTokenFP != a2.CallerTokenFP {
+		t.Errorf("同一枚令牌换的两张票指纹应相同：%q vs %q", a1.CallerTokenFP, a2.CallerTokenFP)
+	}
+	if a1.CallerTokenFP == b.CallerTokenFP {
+		t.Errorf("不同令牌的指纹不该相同（都算成 %q 说明没把令牌算进去）", a1.CallerTokenFP)
+	}
+}
+
 // ---------------- 撤销 ----------------
 
 // 新部署、一条撤销都没有，也必须把撤销表**写出来**。

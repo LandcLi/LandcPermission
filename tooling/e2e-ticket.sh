@@ -201,9 +201,10 @@ check "有效期被令牌剩余钳制" "token_remaining" "$(printf '%s' "$ISSUE_
 echo "== 5. Rust 侧验签 =="
 # 默认 `--offline`：本机 cargo 缓存是热的，且不希望这一步因为网络抖动变红。
 # 干净的 CI runner 上没有缓存，先 `cargo fetch` 再传 CARGO_FLAGS="" 覆盖。
-( cd "$NOTE_REPO/rust" && cargo build ${CARGO_FLAGS---offline} -q -p note-cli ) \
-  || { echo "编译 note-cli 失败（离线缓存缺失时：先在 $NOTE_REPO/rust 跑 cargo fetch，或 CARGO_FLAGS= 重跑）" >&2; exit 1; }
+( cd "$NOTE_REPO/rust" && cargo build ${CARGO_FLAGS---offline} -q -p note-cli -p note-mcp ) \
+  || { echo "编译 note-cli / note-mcp 失败（离线缓存缺失时：先在 $NOTE_REPO/rust 跑 cargo fetch，或 CARGO_FLAGS= 重跑）" >&2; exit 1; }
 CLI="$NOTE_REPO/rust/target/debug/note-cli$GOEXE"
+MCP_BIN="$NOTE_REPO/rust/target/debug/note-mcp$GOEXE"
 
 # 先无票写入两条笔记（本地全权身份），作为「带票能看到的基线」。
 "$CLI" --json --db "$NOTE_DB_M" add --body @- -- 带票验证笔记 <<< "第一行" >/dev/null
@@ -215,6 +216,33 @@ TICKETED="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_
   --as u-42 search 笔记)"
 check "带票也返回 ok" "true" "$(printf '%s' "$TICKETED" | jget "d['ok']")"
 check "带票看到的条数与无票一致" "$BASE_COUNT" "$(printf '%s' "$TICKETED" | jget "len(d['data']['hits'])")"
+
+echo "== 5b. 同一张真票经 MCP =="
+# 为什么单独一段：`mcp-contract.sh` 用的是**本地 `ticket-issue` 签的票**，
+# 而这里用的是**真控制平面签的票**。两条链路各自验过，不等于接起来也通 ——
+# 真票里带 constraints、主体是 agent、还有 on_behalf_of，这些形状
+# `ticket-issue` 那一轮都没覆盖。出口条件一说的「agent 经 SSO 认证后读出数据」，
+# 走的正是这条路。
+mcp_call() { # 一条 tools/call 请求 → tool 返回的 text（CLI 的 stdout）
+  printf '%s\n' "$1" \
+    | LANDCNOTE_DB="$NOTE_DB_M" LANDCNOTE_CLI="$CLI" \
+      LANDCNOTE_TICKET="$TICKET" LANDCNOTE_PUBKEY="$PUB" LANDC_REVOCATIONS="$REV_M" \
+      "$MCP_BIN" 2>"$W/mcp.err" \
+    | jget "d['result']['content'][0]['text']"
+}
+MSEARCH="$(mcp_call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"笔记"}}}')"
+check "MCP 带真票返回 ok" "true" "$(printf '%s' "$MSEARCH" | jget "d['ok']")"
+check "MCP 与 CLI 看到的条数一致" "$BASE_COUNT" "$(printf '%s' "$MSEARCH" | jget "len(d['data']['hits'])")"
+
+# 只读票 + 删除 → 拒。这条路是出口条件三「删不掉」在 MCP 侧的落点。
+DID_M="$(printf '%s' "$MSEARCH" | jget "d['data']['hits'][0]['id']")"
+MDEL="$(mcp_call "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"note_delete\",\"arguments\":{\"id\":\"$DID_M\"}}}")"
+check "MCP 带真票删不掉（not_covered）" "note" \
+  "$(printf '%s' "$MDEL" | jget "d['error']['denied']['reason']['not_covered']['resource']")"
+# 重新搜一次，而不是复用上面那份结果：复用等于断言「刚才那条命令的输出没变」，
+# 验不到「拒绝之后数据还在」。
+MSEARCH2="$(mcp_call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"query":"笔记"}}}')"
+check "删不掉之后那条还在" "$BASE_COUNT" "$(printf '%s' "$MSEARCH2" | jget "len(d['data']['hits'])")"
 
 echo "== 6. 拒绝路径 =="
 # (a) 用票上没有的身份 —— 票上只有 agent-cli-e2e 和 u-42。
@@ -277,6 +305,10 @@ AFTER="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" 
   --as u-42 search 笔记)"
 check "撤销后立即失效" "revoked" "$(printf '%s' "$AFTER" | jget "d['error']['denied']['reason']")"
 check "撤销后 ok=false" "false" "$(printf '%s' "$AFTER" | jget "d['ok']")"
+
+# 同一条拒绝在 MCP 侧也必须一样：撤销发生在数据平面，与从哪个入口进来无关。
+MREV="$(mcp_call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"笔记"}}}')"
+check "撤销后 MCP 侧同样立即失效" "revoked" "$(printf '%s' "$MREV" | jget "d['error']['denied']['reason']")"
 
 # 撤销不该影响别人的票（bob 那张仍然可用）。
 BOB_TICKET="$(printf '%s' "$BOB_BODY" | jget "d['data']['ticket']")"

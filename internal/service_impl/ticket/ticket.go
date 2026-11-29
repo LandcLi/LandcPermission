@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -157,13 +158,16 @@ func (s *ticketServiceImpl) Issue(ctx context.Context, token string, req service
 	// 代价是这条票在审计表里没有记录，只能从数据平面侧的日志反推。
 	// 权衡依据：审计缺失是可补救的运维事故，票据语义混乱不是。
 	if err := s.store.RecordIssue(&model.IssuedTicket{
-		Nonce:        nonce,
-		SubjectKind:  subject.Kind,
-		SubjectID:    subject.ID,
-		OnBehalfOf:   subject.OnBehalfOf,
-		Capabilities: describeCapabilities(req.Capabilities),
-		IssuedAt:     now,
-		ExpiresAt:    &expiresAt,
+		Nonce:         nonce,
+		SubjectKind:   subject.Kind,
+		SubjectID:     subject.ID,
+		OnBehalfOf:    subject.OnBehalfOf,
+		Capabilities:  describeCapabilities(req.Capabilities),
+		IssuedAt:      now,
+		ExpiresAt:     &expiresAt,
+		CallerTokenFP: tokenFingerprint(token),
+		// 只记指纹，不记令牌原文 —— 与「不存票原文」同一条理由：
+		// 审计表里不该堆积仍然有效的凭据。
 	}); err != nil {
 		facade.Errorf("票据已签发但审计记录写入失败（票仍可用）nonce=%s subject=%s: %v",
 			nonce, subject.ID, err)
@@ -411,6 +415,23 @@ func (s *ticketServiceImpl) effectiveTTL(requested int64, who *service.CallerIde
 		}
 	}
 	return ttl, clampedBy, nil
+}
+
+// tokenFingerprint 计算令牌指纹：`sha256(token)` 前 8 字节的 16 个 hex。
+//
+// # 为什么自己算，而不是取 SSO 给的 id
+//
+// `/auth/introspect` 的响应里没有 jti（只有 active / user_id / client_id /
+// scope / exp 这些），没有现成的令牌标识可用。审计要回答「这些票是不是同一次
+// 登录换的」，只能从原文算一个稳定摘要。
+//
+// # 为什么取 8 字节
+//
+// 指纹只做**等值比对**，不做抗碰撞承诺。这个系统一天几百张票，64 bit 的碰撞
+// 概率可以忽略；而留全 32 字节只会让「这是哈希不是 id」更难被一眼看穿。
+func tokenFingerprint(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:8])
 }
 
 // pickNonce 返回一个未被占用过的 nonce。

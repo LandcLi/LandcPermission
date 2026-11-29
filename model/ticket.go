@@ -38,9 +38,15 @@ type IssuedTicket struct {
 	IssuedAt  int64  `json:"issued_at" gorm:"not null;index"`
 	ExpiresAt *int64 `json:"expires_at" gorm:"index"` // nil = 长期票
 
-	// CallerTokenID 是签发时凭据的标识（SSO 的 token 指纹）。
-	// 用于事后回答「这张票是用哪次登录换的」，不存 token 原文。
-	CallerTokenID string `json:"caller_token_id" gorm:"size:64"`
+	// CallerTokenFP 是签发时那枚令牌的**指纹**：`sha256(token)` 前 8 字节的 16 个 hex。
+	//
+	// 用于事后回答「这些票是不是同一次登录换的」（同一个 session 换出来的票指纹相同）。
+	// 为什么是「自己算」而不是取 SSO 给的 id：`/auth/introspect` 不返回 jti
+	// （响应只有 active / user_id / client_id / scope / exp 这些），没有现成标识可用。
+	//
+	// 不可逆，也不该可逆：token 是高熵随机串，没有字典可查；只留 64 bit 是因为它
+	// 只做等值比对，不做抗碰撞承诺 —— 一天几百张票的量级，碰撞可以忽略。
+	CallerTokenFP string `json:"caller_token_fp" gorm:"size:32"`
 
 	CreatedAt time.Time `json:"created_at"`
 }
