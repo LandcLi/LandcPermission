@@ -87,6 +87,17 @@ func setupTicket(t *testing.T, perms *fakePerms, id *service.CallerIdentity) (re
 // setupTicketWith 允许传入自带 byToken 的自省器（审计用例要多身份）。
 func setupTicketWith(t *testing.T, perms *fakePerms, verifier service.IdentityVerifier) (revocationFile string) {
 	t.Helper()
+	return setupTicketOpts(t, perms, verifier, nil)
+}
+
+// setupTicketOpts 再让用例改装配项（目前只有公钥轮换要用到）。
+func setupTicketOpts(
+	t *testing.T,
+	perms *fakePerms,
+	verifier service.IdentityVerifier,
+	tweak func(*service.TicketOptions),
+) (revocationFile string) {
+	t.Helper()
 	setupSQLiteEnv(t)
 
 	// 清空票据两张表。
@@ -102,17 +113,16 @@ func setupTicketWith(t *testing.T, perms *fakePerms, verifier service.IdentityVe
 	dir := t.TempDir()
 	revocationFile = filepath.ToSlash(filepath.Join(dir, "revocations.txt"))
 
-	if err := ticketsvc.Configure(
-		verifier,
-		perms,
-		dao.GetTicketDAO(),
-		service.TicketOptions{
-			Seed:           testSeed,
-			DefaultTTL:     12 * time.Hour,
-			MaxTTL:         24 * time.Hour,
-			RevocationFile: revocationFile,
-		},
-	); err != nil {
+	opts := service.TicketOptions{
+		Seed:           testSeed,
+		DefaultTTL:     12 * time.Hour,
+		MaxTTL:         24 * time.Hour,
+		RevocationFile: revocationFile,
+	}
+	if tweak != nil {
+		tweak(&opts)
+	}
+	if err := ticketsvc.Configure(verifier, perms, dao.GetTicketDAO(), opts); err != nil {
 		t.Fatalf("Configure: %v", err)
 	}
 	return revocationFile
@@ -553,6 +563,81 @@ func TestPublicKeyMatchesSeed(t *testing.T) {
 	}
 	if len(got) != 64 {
 		t.Errorf("公钥应是 64 个 hex 字符，实际 %d", len(got))
+	}
+}
+
+// ---------------- 公钥轮换 ----------------
+
+// 一把与 testSeed 无关的旧钥匙。
+func retiredKeyHex() string {
+	return fmt.Sprintf("%x", ed25519.NewKeyFromSeed(bytes32(0x22)).Public())
+}
+
+// 轮换期的核心性质：`/pubkey` 是控制平面与数据平面之间**唯一**的接口，
+// 少报一把就等于「旧票立刻全废」。所以钉的是「两把都在、当前那把在最前」。
+func TestPublicKeyListsRetiredKeys(t *testing.T) {
+	old := retiredKeyHex()
+	setupTicketOpts(t, &fakePerms{}, fakeIdentity{id: defaultIdentity()}, func(o *service.TicketOptions) {
+		o.RetiredPublicKeys = []string{old}
+	})
+
+	got, err := service.GetTicketService().PublicKey()
+	if err != nil {
+		t.Fatalf("PublicKey: %v", err)
+	}
+	cur := hex.EncodeToString(ed25519.NewKeyFromSeed(testSeed).Public().(ed25519.PublicKey))
+	parts := strings.Split(got, ",")
+	if len(parts) != 2 {
+		t.Fatalf("应报出 2 把公钥，实际 %d 把：%q", len(parts), got)
+	}
+	if parts[0] != cur {
+		t.Errorf("当前公钥应在最前（先试它命中率最高），实际 %q", parts[0])
+	}
+	if parts[1] != old {
+		t.Errorf("旧公钥应在第二位，实际 %q", parts[1])
+	}
+}
+
+// 旧公钥与当前是同一把时不该重复。`/pubkey` 的返回值就是数据平面的信任列表，
+// 而「列表里有几把」正是人判断轮换状态时第一眼看的数字。
+func TestPublicKeyDedupesCurrentKey(t *testing.T) {
+	cur := hex.EncodeToString(ed25519.NewKeyFromSeed(testSeed).Public().(ed25519.PublicKey))
+	setupTicketOpts(t, &fakePerms{}, fakeIdentity{id: defaultIdentity()}, func(o *service.TicketOptions) {
+		// 同一个值写两遍，且一个大写一个小写 —— 都该收成一把
+		o.RetiredPublicKeys = []string{cur, strings.ToUpper(cur)}
+	})
+
+	got, err := service.GetTicketService().PublicKey()
+	if err != nil {
+		t.Fatalf("PublicKey: %v", err)
+	}
+	if strings.Contains(got, ",") {
+		t.Errorf("只有一把钥匙时不该出现分隔符：%q", got)
+	}
+	if got != cur {
+		t.Errorf("去重后应只剩当前公钥:\n got: %s\nwant: %s", got, cur)
+	}
+}
+
+// 坏的公钥必须在**装配期**就被抓。留到验签时才发现，症状是「某张旧票被判
+// 签名失败」—— 那看起来像票据问题，会把排查一路引到时钟漂移上去。
+func TestConfigureRejectsBadRetiredKey(t *testing.T) {
+	err := ticketsvc.Configure(
+		fakeIdentity{id: defaultIdentity()},
+		&fakePerms{},
+		dao.GetTicketDAO(),
+		service.TicketOptions{
+			Seed:              testSeed,
+			DefaultTTL:        12 * time.Hour,
+			MaxTTL:            24 * time.Hour,
+			RetiredPublicKeys: []string{"zz"},
+		},
+	)
+	if err == nil {
+		t.Fatal("坏的公钥应当让装配失败，而不是跑起来等验签时才发现")
+	}
+	if !strings.Contains(err.Error(), "第 1 把") {
+		t.Errorf("报错要点名是第几把，否则多把配置只能靠猜：%v", err)
 	}
 }
 

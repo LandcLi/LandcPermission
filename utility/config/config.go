@@ -36,6 +36,21 @@ type TicketConfig struct {
 	// 这个文件等价于签发权：谁能读它就能签出任意票。别提交进 git。
 	PrivateKeyFile string
 
+	// RetiredPubkeyFile 是**轮换期仍信任的旧公钥**文件：每行一把 64 hex，
+	// 允许空行与 `#` 注释（与 Rust 侧 `--pubkey @文件` 同一种写法）。
+	// 留空表示不轮换，只信任当前那一把。
+	//
+	// 它只影响「数据平面该信哪些公钥」（`GET /api/ticket/pubkey` 的返回值），
+	// **不影响签票** —— 签票永远用 PrivateKeyFile。所以换钥匙的步骤是：
+	//
+	//  1. 新 seed 写进 private_key_file，旧公钥加进本文件，重启；
+	//  2. 数据平面重新拉一次 /pubkey（或重启），手里变成「新+旧」两把；
+	//  3. 等旧票全部过期，删掉本文件里那一行，重启。
+	//
+	// 全程不需要谁重签票，也没有「旧票立刻全废」的停机窗口。
+	// 这就是「不加 kid」换来的东西：票的字节形状一个字没变。
+	RetiredPubkeyFile string
+
 	// DefaultTTL 是请求未指定有效期时用的值。
 	DefaultTTL time.Duration
 	// MaxTTL 是硬上限。请求超过它会被钳制（响应里会说明）。
@@ -162,6 +177,7 @@ func extractConfig(fc *frameconfig.Config) *Config {
 	// 票据签发（other.ticket 段）。
 	cfg.Ticket.SSOBaseURL = fc.GetOtherString("ticket", "sso_base_url")
 	cfg.Ticket.PrivateKeyFile = fc.GetOtherString("ticket", "private_key_file")
+	cfg.Ticket.RetiredPubkeyFile = fc.GetOtherString("ticket", "retired_pubkeys_file")
 	cfg.Ticket.RevocationFile = fc.GetOtherString("ticket", "revocation_file")
 	cfg.Ticket.DefaultTTL = defaultTicketTTL
 	if v, ok := fc.GetOtherPath("ticket", "default_ttl_seconds"); ok {

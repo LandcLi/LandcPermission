@@ -33,6 +33,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,6 +243,26 @@ func PublicKeyHex(seed []byte) (string, error) {
 	}
 	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
 	return fmt.Sprintf("%x", pub), nil
+}
+
+// ParsePublicKeyHex 校验一把 hex 公钥（64 个 hex 字符）。
+//
+// 存在的原因：轮换期仍信任的旧公钥要在**启动时**逐把验过。若留到验签时才发现
+// 某把是坏的，症状是「某张旧票被判签名失败」—— 那看起来像票据问题，会把人
+// 从票一路查到时钟漂移，而真正的错在配置文件里少了一个字符。
+func ParsePublicKeyHex(s string) (ed25519.PublicKey, error) {
+	s = strings.TrimSpace(s)
+	raw, err := hex.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("公钥不是 hex: %w", err)
+	}
+	if len(raw) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf(
+			"公钥必须是 %d 字节（%d 个 hex 字符），实际 %d 字节",
+			ed25519.PublicKeySize, ed25519.PublicKeySize*2, len(raw),
+		)
+	}
+	return ed25519.PublicKey(raw), nil
 }
 
 // Parse 把票串拆回 payload 与签名（不验签，给测试和排查用）。

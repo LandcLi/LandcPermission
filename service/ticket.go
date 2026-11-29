@@ -231,6 +231,12 @@ var (
 type TicketOptions struct {
 	// Seed 是 32 字节 ed25519 种子。与 Rust `ticket-issue` 的 --key 文件同格式。
 	Seed []byte
+	// RetiredPublicKeys 是轮换期仍信任的旧公钥（hex，64 字符一把）。
+	//
+	// **只影响 `/pubkey` 的返回值，不影响签票。** 用途见
+	// `config.TicketConfig.RetiredPubkeyFile` 的注释：换钥匙时先让数据平面
+	// 同时拿新旧两把，等旧票过期再把旧的摘掉 —— 期间没人需要重签票。
+	RetiredPublicKeys []string
 	// DefaultTTL 是请求未指定 ttl_seconds 时用的有效期。
 	DefaultTTL time.Duration
 	// MaxTTL 是硬上限。请求超过它会被钳到它（并在响应里说明）。

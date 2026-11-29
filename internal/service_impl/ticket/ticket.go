@@ -58,6 +58,10 @@ type ticketServiceImpl struct {
 	maxTTL     time.Duration
 	// revocationFile 为空表示「只写库、不导出文件」。
 	revocationFile string
+
+	// retired 是轮换期仍信任的旧公钥（hex），**只进 `/pubkey` 的返回值**。
+	// 装配时已逐把校验并去重，之后不再变，所以读的时候可以共享引用。
+	retired []string
 }
 
 var _ service.TicketService = (*ticketServiceImpl)(nil)
@@ -73,9 +77,18 @@ func (s *ticketServiceImpl) PublicKey() (string, error) {
 		return "", err
 	}
 	s.mu.RLock()
-	seed := s.seed
+	seed, retired := s.seed, s.retired
 	s.mu.RUnlock()
-	return ticketlib.PublicKeyHex(seed)
+	cur, err := ticketlib.PublicKeyHex(seed)
+	if err != nil {
+		return "", err
+	}
+	if len(retired) == 0 {
+		return cur, nil
+	}
+	// 逗号分隔，与数据平面的 `--pubkey` 多值语法是同一个（Rust 侧 `KeyRing` 认它）。
+	// 当前那把放最前：它验得过的票最多，先试它就少走几轮。
+	return strings.Join(append([]string{cur}, retired...), ","), nil
 }
 
 func (s *ticketServiceImpl) Issue(ctx context.Context, token string, req service.IssueRequest) (*service.IssueResult, error) {
@@ -670,8 +683,27 @@ func Configure(
 	}
 
 	// 先在本地验一次「这个私钥能不能导出公钥」，避免运行到签票时才发现。
-	if _, err := ticketlib.PublicKeyHex(opts.Seed); err != nil {
+	cur, err := ticketlib.PublicKeyHex(opts.Seed)
+	if err != nil {
 		return fmt.Errorf("票据装配失败：%w", err)
+	}
+
+	// 旧公钥逐把验过，装配期就与当前公钥去重。去重不是洁癖：`/pubkey` 的
+	// 返回值就是数据平面的信任列表，同一把出现两次会让「列表里有几把」
+	// 这个数字骗人，而排查轮换问题第一眼看的正是它。
+	retired := make([]string, 0, len(opts.RetiredPublicKeys))
+	seen := map[string]bool{cur: true}
+	for i, h := range opts.RetiredPublicKeys {
+		pub, err := ticketlib.ParsePublicKeyHex(h)
+		if err != nil {
+			return fmt.Errorf("票据装配失败：第 %d 把旧公钥不合法: %w", i+1, err)
+		}
+		hex := fmt.Sprintf("%x", pub)
+		if seen[hex] {
+			continue
+		}
+		seen[hex] = true
+		retired = append(retired, hex)
 	}
 
 	svc := &ticketServiceImpl{
@@ -682,6 +714,7 @@ func Configure(
 		defaultTTL:     opts.DefaultTTL,
 		maxTTL:         opts.MaxTTL,
 		revocationFile: opts.RevocationFile,
+		retired:        retired,
 	}
 
 	if opts.RevocationFile == "" {

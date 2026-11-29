@@ -26,6 +26,7 @@ import (
 	_ "github.com/LandcLi/LandcPermission/internal" // 触发默认实现注册（DI）
 	permissionsvc "github.com/LandcLi/LandcPermission/internal/service_impl/permission"
 	ticketsvc "github.com/LandcLi/LandcPermission/internal/service_impl/ticket"
+	ticketlib "github.com/LandcLi/LandcPermission/internal/ticket"
 	"github.com/LandcLi/LandcPermission/model"
 	"github.com/LandcLi/LandcPermission/service"
 	"github.com/LandcLi/LandcPermission/utility/config"
@@ -259,16 +260,21 @@ func wireTicket(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
+	retired, err := loadRetiredPubkeys(cfg.Ticket.RetiredPubkeyFile)
+	if err != nil {
+		return err
+	}
 
 	if err := ticketsvc.Configure(
 		ssoauth.New(cfg.Ticket.SSOBaseURL),
 		service.GetPermissionService(),
 		dao.GetTicketDAO(),
 		service.TicketOptions{
-			Seed:           seed,
-			DefaultTTL:     cfg.Ticket.DefaultTTL,
-			MaxTTL:         cfg.Ticket.MaxTTL,
-			RevocationFile: cfg.Ticket.RevocationFile,
+			Seed:              seed,
+			RetiredPublicKeys: retired,
+			DefaultTTL:        cfg.Ticket.DefaultTTL,
+			MaxTTL:            cfg.Ticket.MaxTTL,
+			RevocationFile:    cfg.Ticket.RevocationFile,
 		},
 	); err != nil {
 		return err
@@ -315,6 +321,41 @@ func loadTicketSeed(path string) ([]byte, error) {
 		return nil, fmt.Errorf("票据私钥 %s 不是合法 hex: %w", path, err)
 	}
 	return seed, nil
+}
+
+// loadRetiredPubkeys 读轮换期仍信任的旧公钥。每行一把 hex，允许空行与 `#` 注释。
+//
+// 三种情况分开处理，因为正确反应不同：
+//   - 没配（空路径）：没有旧钥匙，正常；
+//   - 配了但文件打不开：**启动失败**。当成「没有」会让轮换静默失效 ——
+//     重启后旧票突然全废，而日志里只有一行容易被略过的 warn；
+//   - 某一把不合法：**启动失败**并点名第几行，理由同上。
+//
+// 与 `private_key_file` 同一条判据：签票/信任公钥都是安全边界，
+// 「配错了但服务照跑」会让运维以为票据可用，直到某个 agent 半夜拿不到票。
+func loadRetiredPubkeys(path string) ([]string, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"读取旧公钥文件 %s 失败（配了这一项就要求它存在；不轮换就删掉它）: %w", path, err,
+		)
+	}
+	var out []string
+	for i, line := range strings.Split(string(raw), "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		pub, err := ticketlib.ParsePublicKeyHex(s)
+		if err != nil {
+			return nil, fmt.Errorf("旧公钥文件 %s 第 %d 行: %w", path, i+1, err)
+		}
+		out = append(out, fmt.Sprintf("%x", pub))
+	}
+	return out, nil
 }
 
 // Models 返回本系统负责的持久化模型（模型清单唯一来源）。

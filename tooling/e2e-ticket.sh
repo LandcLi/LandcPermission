@@ -399,6 +399,96 @@ contains "撤销表缺失时 fail-closed" "unavailable" "$NO_TABLE"
 check "撤销表缺失时 ok=false" "false" "$(printf '%s' "$NO_TABLE" | jget "d['ok']")"
 cp "$EXISTS_BACKUP" "$REV"
 
+echo "== 9. 公钥轮换（多把钥匙并信） =="
+# 这一段验的是「不加 kid」在**跨语言**上真的成立：Permission 把当前公钥与旧公钥
+# 拼成一个逗号串（Go 侧 PublicKey），note-cli 用 KeyRing 解析它（Rust 侧）。
+# 两边没有共享代码，唯一的约定是那个串的形状 —— 不真跑一次就只是相信它成立。
+KEY2="$W/ticket2.key"
+python3 -c "import os,sys;sys.stdout.write(os.urandom(32).hex())" > "$KEY2"
+RETIRED="$W/retired.txt"
+printf '# 上一阶段的公钥。轮换期保留：旧票靠它验，全部过期后删掉这一行。\n%s\n' "$PUB" > "$RETIRED"
+
+CFG2="$W/config2.yaml"
+KEY2_M="$(cygpath -m "$KEY2" 2>/dev/null || echo "$KEY2")"
+RETIRED_M="$(cygpath -m "$RETIRED" 2>/dev/null || echo "$RETIRED")"
+python3 - "$CFG" "$CFG2" "$KEY2_M" "$RETIRED_M" <<'PY'
+import sys
+src, dst, key2, retired = sys.argv[1:5]
+out = []
+for line in open(src, encoding='utf-8'):
+    if line.lstrip().startswith('private_key_file:'):
+        indent = line[:len(line) - len(line.lstrip())]
+        out.append(f'{indent}private_key_file: "{key2}"\n')
+        out.append(f'{indent}retired_pubkeys_file: "{retired}"\n')
+    else:
+        out.append(line)
+open(dst, 'w', encoding='utf-8', newline='').write(''.join(out))
+PY
+
+# 换私钥 + 保留旧公钥，重启（同一端口、同一个库）。这就是轮换的第二步。
+kill "$PERM_PID" 2>/dev/null
+wait "$PERM_PID" 2>/dev/null
+LANDC_CONFIG="$CFG2" "$W/permission$GOEXE" >"$W/perm2.log" 2>&1 &
+PERM_PID=$!
+if ! wait_http "$BASE_PERM"; then
+  echo "轮换后重启失败：$(cat "$W/perm2.log")" >&2
+  exit 1
+fi
+
+KEYS="$(curl -s "$BASE_PERM/api/ticket/pubkey" | jget "d['data']['public_key']")"
+check "轮换期 /pubkey 报出两把" "2" "$(printf '%s' "$KEYS" | awk -F, '{print NF}')"
+check "当前那把在最前（旧的在第二）" "yes" \
+  "$([ "$(printf '%s' "$KEYS" | cut -d, -f2)" = "$PUB" ] && echo yes || echo no)"
+
+# 整段的重点：旧钥匙签的票，在「新+旧」并列里必须仍能验。
+# 否则轮换就等于「所有人立刻重签」—— 那正是要避免的那个停机窗口。
+# 用 bob 那张：agent 那张在第 7 段已经被撤销了，拿它测会得到 revoked，
+# 看起来「被拒了」，实际拒的是撤销而不是签名。
+OLD_AFTER_ROTATE="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$KEYS" --revocations "$REV_M" \
+  --ticket "$BOB_TICKET" --as u-99 search 笔记)"
+check "轮换后旧票仍能读（命中的是第二把）" "true" \
+  "$(printf '%s' "$OLD_AFTER_ROTATE" | jget "d['ok']")"
+
+# 对照组：只给新的那把，同一张旧票必须被拒。
+# 没有这条，上面那条「通过」也可能是因为根本没验签 —— 那就成了永远绿的测试。
+ONLY_NEW="$(printf '%s' "$KEYS" | cut -d, -f1)"
+ONLY_NEW_BODY="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$ONLY_NEW" --revocations "$REV_M" \
+  --ticket "$BOB_TICKET" --as u-99 search 笔记)"
+check "只给新公钥时旧票被拒（对照组）" "false" "$(printf '%s' "$ONLY_NEW_BODY" | jget "d['ok']")"
+contains "拒因落在签名上（malformed）" "malformed" "$ONLY_NEW_BODY"
+
+# 新钥匙签的新票，在同一个两把串里也要能验 —— 否则就叫「换掉了」，不叫「并列」。
+NEW_ISSUE="$(curl -s -X POST "$BASE_PERM/api/ticket/issue" \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer agent-token' \
+  -d '{"capabilities":[{"resource":"note","actions":["read"]}]}')"
+NEW_TICKET="$(printf '%s' "$NEW_ISSUE" | jget "d['data']['ticket']")"
+NEW_VIA_RING="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$KEYS" --revocations "$REV_M" \
+  --ticket "$NEW_TICKET" --as u-42 search 笔记)"
+check "新钥匙签的新票也能验" "true" "$(printf '%s' "$NEW_VIA_RING" | jget "d['ok']")"
+
+# 坏的旧公钥必须在启动时就被拦住。跑起来的话，症状是「某张旧票被判签名失败」，
+# 那看起来像票据问题，会把排查一路引到时钟漂移上去。
+BAD_RETIRED="$W/retired-bad.txt"
+printf 'zz\n' > "$BAD_RETIRED"
+BAD_RETIRED_M="$(cygpath -m "$BAD_RETIRED" 2>/dev/null || echo "$BAD_RETIRED")"
+BAD_CFG="$W/config-bad.yaml"
+python3 - "$CFG2" "$BAD_CFG" "$BAD_RETIRED_M" <<'PY'
+import re, sys
+src, dst, bad = sys.argv[1:4]
+s = open(src, encoding='utf-8').read()
+s = re.sub(r'retired_pubkeys_file: ".*"', 'retired_pubkeys_file: "%s"' % bad, s)
+open(dst, 'w', encoding='utf-8', newline='').write(s)
+PY
+
+kill "$PERM_PID" 2>/dev/null
+wait "$PERM_PID" 2>/dev/null
+PERM_PID=""
+BAD_START="$(LANDC_CONFIG="$BAD_CFG" timeout 15 "$W/permission$GOEXE" 2>&1)"
+BAD_EXIT=$?
+check "坏旧公钥 → 起不来（而不是跑起来再说）" "no" \
+  "$([ "$BAD_EXIT" -eq 0 ] && echo yes || echo no)"
+contains "报错点名第几行" "第 1 行" "$BAD_START"
+
 echo
 echo "------------------------------"
 printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
