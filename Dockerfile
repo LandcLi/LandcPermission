@@ -1,5 +1,9 @@
 # ==================== Build Stage ====================
-FROM golang:1.26-alpine AS builder
+# 版本必须与 go.mod 的 toolchain 行一致（tooling/check-go-version.sh 会断言）。
+# 不用浮动的 `golang:1.26-alpine`：镜像在发布前会被缓存 / 会被固定 digest 的策略
+# 拦住，而「发布产物用的 Go」是安全扫描真正关心的事 —— 它不是 go.mod 里那句
+# 声明，是这一行。
+FROM golang:1.26.11-alpine AS builder
 
 WORKDIR /build
 

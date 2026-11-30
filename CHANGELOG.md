@@ -5,6 +5,33 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **GO-2026-6859（标准库 `net/http` 的 `MaxBytesReader` 头部竞态，可致服务崩溃）**。
+  工具链从 `go1.26.5` 升到 `go1.26.11`。这类漏洞只能靠换编译器修，改业务代码无效 ——
+  而修之前版本号写在三个互不知道的地方：`go.mod` 的 `toolchain go1.26.5`、CI 里
+  六个 job 各一份 `go-version: "1.26.10"`、Dockerfile 的浮动 `golang:1.26-alpine`。
+  「升一处、忘一处」只是时间问题，而忘掉的那处**仍然是绿的**，安全扫描器的意义正好被抵消。
+- 顺带升掉三个「导入但代码未触达」的依赖漏洞：`filippo.io/edwards25519`
+  v1.1.0→v1.1.1（GO-2026-4503，`MultiScalarMult` 对非单位点算出错误结果）、
+  `golang.org/x/net` v0.60.0→v0.62.0（GO-2026-6860 / GO-2026-6866）、
+  `golang.org/x/crypto` v0.57.0→v0.59.0（GO-2026-5932）。这三个此前不影响 CI 结论
+  （`govulncheck` 只在符号可达时才红），但「现在不可达」不等于「永远不可达」。
+  现在 `govulncheck -show verbose ./...` 为 `No vulnerabilities found.`
+
+### 变更
+
+- **Go 版本收敛到单一事实源**：`go.mod` 的 `toolchain` 行。所有 workflow 改用
+  `actions/setup-go@v6` + `go-version-file: go.mod`，不再写版本号。
+  必须 v6 及以上：v5 只读 `go` 指令（`1.26.0`），不认识 `toolchain` 行，
+  照抄成 `go-version-file` 会**静默降级**到 1.26.0，比写死更糟。
+  Dockerfile 固定为同一版本的 `golang:1.26.11-alpine`（原来浮动，无法回答
+  「发布镜像里的二进制到底是哪个 Go 编的」）。
+- 新增 `tooling/check-go-version.sh` 并接入 lint job：断言 `go.mod` / `Dockerfile` /
+  所有 workflow 三处版本一致，且 workflow 里不许再出现 `go-version:`。
+  这条断言的存在理由很具体：`govulncheck` 扫的是 `go.mod` 的工具链，
+  而**发布产物**用的是 Dockerfile 的镜像 —— 两者分叉时，CI 绿、镜像带漏洞。
+
 ## [0.2.2] - 2026-10-26
 
 ### 新增
