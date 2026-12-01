@@ -182,6 +182,84 @@ docker run -d --name landc-permission \
 挂载 `data/` 是关键：不挂载时容器重建会丢掉 SQLite 库。
 
 
+## 接入一个新应用（从零到读数据）
+
+这一节写给**第一次接这套底座的人**。它假设你只读过这一节，没读过源码。
+
+接入分两方，别混在一起：
+
+| 谁做 | 做什么 | 频率 |
+|---|---|---|
+| 运维 / 管理员 | 建权限、给某个人授权 | 一次性（改权限时才来） |
+| 应用 | 拿令牌 → 取公钥 → 换票 → 用票读数据 | 每次启动 / 每张票 |
+
+### 第 0 步（运维）：建权限 + 授权
+
+管理接口认的是 **SSO 令牌**，不是本服务的令牌。所以先要有一个管理员：
+
+1. 在 `config.yaml` 的 `other.security.admin_user_ids` 里写上你的 SSO `user_id`，
+   重启服务（这一项只用于**引导**，见配置样例里的说明）；
+2. 用 SSO 登录拿到令牌，调管理接口：
+
+```bash
+PERM=http://127.0.0.1:8082
+TOKEN=<你的 SSO 访问令牌>
+
+# 建一条权限：note:read
+curl -X POST $PERM/api/permission/create \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"读取笔记","code":"note:read","resource":"note","action":"read"}'
+# → {"code":10000,"data":{"id":1,...}}
+
+# 授给要用的那个人（这里 user_id=42）
+curl -X POST $PERM/api/permission/grant-direct \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"user_id":42,"grants":[{"permission_id":1,"reason":"接入"}]}'
+# → {"code":10000,"data":{"success":true}}
+```
+
+授权之后建议把 `admin_user_ids` 清空（改为给管理员授 `permission:manage`），
+让「谁是管理员」变成库里可审计的数据 —— 名单只是让第一次授权成为可能。
+
+### 第 1~4 步（应用）：四次调用
+
+```bash
+# 1 令牌：走 SSO 登录拿，形如 Authorization: Bearer <token>
+# 2 公钥（不需要鉴权，谁都能取）
+curl $PERM/api/ticket/publickey
+# → {"code":10000,"data":{"pubkey":"<64 hex>"}}
+
+# 3 换票：capabilities 不能超出第 0 步授过的范围，否则整张拒签（40300）
+curl -X POST $PERM/api/ticket/issue \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"capabilities":[{"resource":"note","action":"read"}],"ttl_seconds":3600}'
+
+# 4 用票读数据（数据平面，note-cli 是数据平面的客户端）
+note-cli search "关键词" --ticket <票> --pubkey <公钥>
+```
+
+完整可运行版本见 `examples/minimal-app/main.go`——**只有标准库，零依赖**。
+那是刻意为之：如果接入需要先理解一套 SDK，「一天接完」就不成立。
+
+### 四个会绊住你的地方
+
+1. **两个平面的封套不一样。** 控制平面（本服务）是 `{code, data}`，`code=10000`
+   表示成功（不是 `0`）；数据平面（note-cli / 数据服务）是 `{ok, data}`。
+   按 `code==0` 判成功会把「全红」看成「全绿」。
+2. **公钥要单独取。** 它不在换票的响应里，`GET /api/ticket/publickey`。
+3. **票的有效期会被令牌钳制。** 你申请 12 小时、令牌只剩 30 分钟，票就只有 30 分钟。
+   请求超了上限会被钳制并在响应里说明，不会报错。
+4. **撤销表是文件。** 数据平面启动时读 `--revocations` 指向的那份；跨机部署时
+   要确保它能读到，否则数据平面 fail-closed，所有票都被拒（看起来像「签票坏了」）。
+
+### 错误码对照
+
+| 码 | 含义 | 该做什么 |
+|---|---|---|
+| 40100 | 未授权（管理接口） | 令牌无效或过期，重新登录 |
+| 40300 | 禁止 / 申请的能力超出授权 | 管理接口：找管理员授权；换票：确认 `capabilities` 在已授范围内 |
+| 50002 | 依赖服务不可达（SSO / 数据库） | 找运维，不是权限问题 |
+
 ## 使用 SDK（远程调用模式）
 
 ```go
