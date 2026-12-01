@@ -17,6 +17,7 @@
 # 用法：
 #   bash tooling/deploy-local.sh --sso http://127.0.0.1:8081
 #   bash tooling/deploy-local.sh --sso ... --port 9090 --dir /var/lib/landc-ticket
+#   bash tooling/deploy-local.sh --sso ... --admin-ids 42   # 指定引导管理员
 #   bash tooling/deploy-local.sh --stop          # 停掉上一次起的那个
 set -uo pipefail
 
@@ -27,6 +28,7 @@ DATA_DIR="$REPO_ROOT/data"
 SSO_URL=""
 SEED_FILE=""
 RETIRED_FILE=""
+ADMIN_IDS=""
 DO_STOP=0
 FOREGROUND=0
 
@@ -37,6 +39,7 @@ while [ $# -gt 0 ]; do
     --dir) DATA_DIR="${2:-}"; shift 2 ;;
     --seed-file) SEED_FILE="${2:-}"; shift 2 ;;
     --retired) RETIRED_FILE="${2:-}"; shift 2 ;;
+    --admin-ids) ADMIN_IDS="${2:-}"; shift 2 ;;
     --foreground) FOREGROUND=1; shift ;;
     --stop) DO_STOP=1; shift ;;
     -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -134,6 +137,13 @@ other:
     sso_base_url: "$SSO_URL"
     private_key_file: "$(mpath "$KEY")"
     revocation_file: "$(mpath "$REV")"
+  security:
+    # 管理接口（/api/permission/*、/api/role/*）认 SSO 令牌，判据是
+    # 「SSO 说你是谁」+「本服务说你能不能管权限」。首次部署没有任何人
+    # 持有 permission:manage，所以这里必须先点名一个引导管理员，
+    # 否则管理接口全部 403（而不是 401 —— 身份是清楚的，缺的是授权）。
+    sso_base_url: "$SSO_URL"
+    admin_user_ids: [$ADMIN_IDS]
 YAML
   # 轮换期才加这一项。写进配置的是**文件**而不是内联字符串：
   # 旧公钥可能有几把，而文件里能写注释说明「这把是什么时候的、什么时候能删」。

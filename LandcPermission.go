@@ -15,9 +15,12 @@ import (
 	"github.com/LandcLi/landc-go/frame/pkg/meta"
 	"github.com/LandcLi/landc-go/frame/pkg/middleware"
 	"github.com/LandcLi/landc-go/frame/pkg/web"
+	"github.com/LandcLi/landc-go/log/facade"
 
 	"github.com/LandcLi/LandcPermission/api/permission"
+	permissionv1 "github.com/LandcLi/LandcPermission/api/permission/v1"
 	"github.com/LandcLi/LandcPermission/api/role"
+	rolev1 "github.com/LandcLi/LandcPermission/api/role/v1"
 	ticketapi "github.com/LandcLi/LandcPermission/api/ticket"
 	ticketv1 "github.com/LandcLi/LandcPermission/api/ticket/v1"
 	"github.com/LandcLi/LandcPermission/dao"
@@ -56,7 +59,17 @@ func InitWithConfig(cfg *config.Config) (*web.Server, error) {
 	})
 
 	// 框架级中间件（trace / CORS / recovery / 鉴权）
-	server.Engine().Use(middleware.Trace(), middleware.CORS(), middleware.Recovery(), authMiddleware())
+	//
+	// 两个鉴权中间件串联，各管一段：
+	//   authMiddleware   —— 框架 JWT，跳过票据端点与**管理端点**；
+	//   manageGuard      —— 接管管理端点：认 SSO 令牌 + 判管理权限。
+	//
+	// 顺序不能反：manageGuard 只处理管理路径，非管理路径必须已经由
+	// authMiddleware 做过判断（否则一个都不认识，请求直穿到控制器）。
+	server.Engine().Use(
+		middleware.Trace(), middleware.CORS(), middleware.Recovery(),
+		authMiddleware(), manageGuard(),
+	)
 
 	if err := initInfrastructure(cfg); err != nil {
 		return nil, err
@@ -93,15 +106,15 @@ func InitWithConfigAndGin(cfg *config.Config, ginEngine *gin.Engine) error {
 	return nil
 }
 
-// authMiddleware 是框架 JWT 中间件，额外跳过票据的三个端点。
+// authMiddleware 是框架 JWT 中间件，跳过票据端点与**管理端点**。
 //
-// # 为什么要跳过
+// # 为什么要跳过票据端点
 //
 // 框架的 `middleware.Auth()` 用**本服务自己的** HS256 密钥验令牌（jwt.secret）。
 // 而票据端点的调用方带的是 **SSO 签发的**令牌 —— 两把密钥不同，
 // 不跳过的话，所有合法调用都会在中间件那一层被 401，根本到不了控制器。
 //
-// # 跳过后谁来鉴权
+// # 跳过后谁给票据端点鉴权
 //
 // 控制器内部：`service.GetTicketService().Issue/Revoke` 第一件事就是调 SSO
 // 的自省接口验证令牌。所以「跳过」不等于「不鉴权」，只是把鉴权的位置从
@@ -111,15 +124,78 @@ func InitWithConfigAndGin(cfg *config.Config, ginEngine *gin.Engine) error {
 // `publickey` 也跳过：公钥本来就是公开信息，数据平面在配 `--pubkey` 时
 // 就要拿到它，要求先登录才能取会让首次接入凭空多一道手续。
 //
+// # 为什么要跳过管理端点（以及跳过后谁管）
+//
+// 同一个理由，但结论不同：管理端点同样由 SSO 令牌调用，所以框架这层必须跳过；
+// 不同的是一跳过去就没人管了 —— 票据端点在控制器里自鉴权，而管理端点有 23 个
+// 控制器方法，逐个加鉴权必然漏。所以管理端点交给紧随其后的 `manageGuard`
+// 中间件统一接管（认 SSO 令牌 + 判「这个人能不能管权限」）。
+//
 // # 一处必须守住的纪律
 //
-// 这三个路径的鉴权全靠控制器自己的第一行。**新增任何票据端点时，
+// 票据这三个路径的鉴权全靠控制器自己的第一行。**新增任何票据端点时，
 // 必须同时把它加进 skip 列表，并在控制器里做身份校验** —— 忘了做，
 // 那个端点就是裸的。`internal/controller/ticket` 的测试钉住了
 // 「不带令牌 → 401」，加端点时请同时加一条同样的断言。
+//
+// 管理端点的纪律略有不同：新端点只要落在 `/api/permission/` 或 `/api/role/`
+// 前缀下，`manageGuard` 就自动接管；但**仍要加进 skip 列表**，否则框架那层
+// 先把它 401 掉。漏加的后果是「端点用不了」（响亮），不是「端点裸奔」（安静）——
+// 方向算安全，但仍然是个故障。`TestEveryManageRouteRequiresIdentity` 遍历
+// 已注册路由来钉这一点。
 func authMiddleware() gin.HandlerFunc {
-	return middleware.AuthWithSkip(ticketEndpointPaths()...)
+	paths := append(ticketEndpointPaths(), manageEndpointPaths()...)
+	return middleware.AuthWithSkip(paths...)
 }
+
+// manageEndpointPaths 返回管理端点的路径列表（供框架中间件跳过）。
+//
+// 与 ticketEndpointPaths 同一种做法：从请求结构体的 meta 标签读，不用字面量。
+// 字面量与路由注册是两份副本，改一处忘另一处时，症状是「框架把管理请求 401 掉」
+// 或「跳过了一条不存在的路径」（后者完全静默）。
+//
+// 新增管理端点时必须在这里补一行 —— 这不是可以靠前缀自动发现的：`AuthWithSkip`
+// 只接受精确路径。漏补不会让端点裸奔（`manageGuard` 仍按前缀拦），但会让它
+// 401 且报「authorization header is required」，容易误判成鉴权配置坏了。
+func manageEndpointPaths() []string {
+	reqs := []interface{}{
+		// permission
+		&permissionv1.CreatePermissionRequest{},
+		&permissionv1.UpdatePermissionRequest{},
+		&permissionv1.DeletePermissionRequest{},
+		&permissionv1.GetPermissionRequest{},
+		&permissionv1.ListPermissionsRequest{},
+		&permissionv1.AssignPermissionsRequest{},
+		&permissionv1.RevokePermissionsRequest{},
+		&permissionv1.GetRolePermissionsRequest{},
+		&permissionv1.AssignRolesRequest{},
+		&permissionv1.RevokeRolesRequest{},
+		&permissionv1.GetUserRolesRequest{},
+		&permissionv1.GetUserPermissionsRequest{},
+		&permissionv1.GrantUserPermissionsRequest{},
+		&permissionv1.RevokeUserPermissionsRequest{},
+		&permissionv1.GetUserDirectPermissionsRequest{},
+		&permissionv1.GetUserEffectivePermissionsRequest{},
+		&permissionv1.CheckPermissionRequest{},
+		&permissionv1.CheckPermissionWithContextRequest{},
+		// role
+		&rolev1.CreateRoleRequest{},
+		&rolev1.UpdateRoleRequest{},
+		&rolev1.DeleteRoleRequest{},
+		&rolev1.GetRoleRequest{},
+		&rolev1.ListRolesRequest{},
+	}
+	out := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		if p, ok := meta.Data(req)["path"].(string); ok && p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ManageEndpointPaths 返回管理端点的路径列表，供库模式的宿主配置鉴权跳过。
+func ManageEndpointPaths() []string { return manageEndpointPaths() }
 
 // ticketEndpointPaths 从请求结构体的 meta 标签里读出票据端点路径。
 //
@@ -198,7 +274,48 @@ func initInfrastructure(cfg *config.Config) error {
 	if err := wireTicket(cfg); err != nil {
 		return err
 	}
+	wireManageAuth(cfg)
 	return nil
+}
+
+// wireManageAuth 装配管理面鉴权（`/api/permission/*`、`/api/role/*`）。
+//
+// # 没配 SSO 就明说，不要静默
+//
+// 管理面需要自省 SSO 令牌才能回答「你是谁」。没配 SSO 地址时本服务没有第二
+// 权威可用（本服务自己的 JWT 密钥没有任何签发方 —— 全仓搜 `jwt.secret` 只有
+// 中间件在读它），硬编码放行等于把权限表交给全互联网。
+//
+// 所以这里选择「明确不可用」：所有管理请求返回 503 并带上这段原因。
+// 与票据的取舍一致 —— 配错了要响亮，不要等到某个 agent 半夜拿不到票。
+func wireManageAuth(cfg *config.Config) {
+	if cfg == nil {
+		manageAuth.disable("配置为空")
+		return
+	}
+	if cfg.Security.SSOBaseURL == "" {
+		manageAuth.disable(
+			"未配置 SSO 地址。管理接口需要用 SSO 令牌判断调用方身份，请配置 " +
+				"other.security.sso_base_url（未配置时回落到 other.ticket.sso_base_url）")
+		return
+	}
+
+	manageAuth.confer(
+		ssoauth.New(cfg.Security.SSOBaseURL),
+		service.GetPermissionService(),
+		cfg.Security.AdminUserIDs,
+	)
+
+	// 全新部署 + 空名单 = 管理面进不去（还没有任何人持有 permission:manage）。
+	// 这不是错误 —— 名单本来就该在授出第一个管理权限后清空 —— 但要让人知道
+	// 第一次该怎么进门，否则「管理接口全部 403」会被当成故障排查很久。
+	if len(cfg.Security.AdminUserIDs) == 0 {
+		facade.Warnf(
+			"管理面只认权限表中的 %s:%s，当前 other.security.admin_user_ids 为空；"+
+				"若这是全新部署，请先在其中列出一个引导管理员，否则没有任何人能调用管理接口",
+			ManageResource, ManageAction,
+		)
+	}
 }
 
 // wirePermissionCache 按配置设定「有效权限缓存」的存活时间。

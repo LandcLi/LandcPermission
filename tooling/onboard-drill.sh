@@ -66,14 +66,20 @@ for _ in $(seq 1 100); do
   curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$SSO_PORT/auth/introspect" && break
   sleep 0.1
 done
+# --admin-ids 42：假 SSO 里 agent-token 对应 user 42，把他设成引导管理员，
+# 这样下一步「用 SSO 令牌调管理接口」才进得去。全新部署没有这个点名人，
+# 管理面就永远 403 —— 那个循环依赖是设计上必须显式打破的。
 bash "$REPO_ROOT/tooling/deploy-local.sh" --sso "http://127.0.0.1:$SSO_PORT" \
-  --port "$PERM_PORT" --dir "$W/permdata" >"$W/deploy.log" 2>&1 || {
+  --port "$PERM_PORT" --dir "$W/permdata" --admin-ids 42 >"$W/deploy.log" 2>&1 || {
   echo "部署失败：" >&2; tail -20 "$W/deploy.log" >&2; exit 1
 }
 
 # 授权：这一步是「接入」里最容易被漏掉的一步 —— 服务起来了、票也换了，
 # 但主体名下没有 note:read，签票会被拒（40300 申请的能力超出已有授权）。
-# 先走**管理接口**（接入方正常应该走这条），走不通再退回 seed 程序。
+#
+# 走的是**管理接口**，凭据就是上一步换票用的同一个 SSO 令牌（agent-token）。
+# 这一段以前是「走不通就退回 seed 程序写库」，那等于承认「接入还得写 Go」；
+# 管理面认 SSO 令牌之后，这里不再有兜底 —— 走不通就是失败，如实报错。
 BASE="http://127.0.0.1:$PERM_PORT"
 jget() { python3 -c "import sys,json;d=json.load(sys.stdin);print($1)" 2>/dev/null; }
 
@@ -81,23 +87,16 @@ CREATED="$(curl -s --max-time 10 -X POST "$BASE/api/permission/create" \
   -H 'Authorization: Bearer agent-token' -H 'Content-Type: application/json' \
   -d '{"name":"note read","code":"note:read","resource":"note","action":"read","description":"onboard"}')"
 PERM_ID="$(printf '%s' "$CREATED" | jget "d['data']['id']")"
-if [ -n "$PERM_ID" ]; then
-  GRANTED="$(curl -s --max-time 10 -X POST "$BASE/api/permission/grant-direct" \
-    -H 'Authorization: Bearer agent-token' -H 'Content-Type: application/json' \
-    -d "{\"user_id\":42,\"grants\":[{\"permission_id\":$PERM_ID,\"reason\":\"onboard\"}]}")"
-  GRANT_OK="$(printf '%s' "$GRANTED" | jget "d['data']['success']")"
-else
-  GRANT_OK=""
-fi
+[ -n "$PERM_ID" ] || {
+  echo "    管理接口建权限失败：$(printf '%s' "$CREATED" | head -c 200)" >&2; exit 1; }
 
-if [ "$GRANT_OK" = "True" ]; then
-  echo "    授权走的是管理接口（/api/permission/create + /grant-direct）"
-else
-  echo "    ⚠ 管理接口授权没走通（create 回：$(printf '%s' "$CREATED" | head -c 120)）"
-  echo "      退回 seed 程序 —— 这条就是「接入还得写 Go」的实证，记在报告里。"
-  ( cd "$REPO_ROOT" && go run ./tests/e2e/seed --config "$W/permdata/config.yaml" ) \
-    >"$W/seed.log" 2>&1 || { echo "seed 也失败：" >&2; tail -10 "$W/seed.log" >&2; exit 1; }
-fi
+GRANTED="$(curl -s --max-time 10 -X POST "$BASE/api/permission/grant-direct" \
+  -H 'Authorization: Bearer agent-token' -H 'Content-Type: application/json' \
+  -d "{\"user_id\":42,\"grants\":[{\"permission_id\":$PERM_ID,\"reason\":\"onboard\"}]}")"
+GRANT_OK="$(printf '%s' "$GRANTED" | jget "d['data']['success']")"
+[ "$GRANT_OK" = "True" ] || {
+  echo "    管理接口授权失败：$(printf '%s' "$GRANTED" | head -c 200)" >&2; exit 1; }
+echo "    授权走的是管理接口（/api/permission/create + /grant-direct），未使用 seed"
 
 step "3/5 编译新应用（examples/minimal-app，零依赖）"
 ( cd "$REPO_ROOT" && go build -o "$W/app$GOEXE" ./examples/minimal-app ) || exit 1

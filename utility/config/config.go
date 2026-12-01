@@ -17,6 +17,38 @@ type Config struct {
 	Org      OrgServiceConfig
 	Cache    CacheConfig
 	Ticket   TicketConfig
+	Security SecurityConfig
+}
+
+// SecurityConfig 是管理面（`/api/permission/*`、`/api/role/*`）的鉴权配置
+// （`other.security` 段）。
+//
+// # 为什么管理面需要单独的配置，而不复用票据那套
+//
+// 票据端点的调用方是「要票的应用」，它带的是 SSO 令牌；管理端点的调用方是
+// 「配权限的人」，带的也是 SSO 令牌。两者都要自省，但**判据不同**：
+// 票据端点只问「你是谁」，管理端点还要问「你凭什么改权限表」。
+// 把两件事塞进一个配置，会让「谁能管权限」这个最关键的问题失去显式答案。
+type SecurityConfig struct {
+	// SSOBaseURL 是管理面自省令牌用的 SSO 地址（形态 http://host:port）。
+	//
+	// 留空时回落到 `other.ticket.sso_base_url` —— 绝大多数部署两者是同一个
+	// SSO，没必要写两遍。两者都空 → 管理面不可用（请求返回 503 并说明原因），
+	// 而不是「默认放行」或「默认拒绝但不解释」。
+	SSOBaseURL string
+
+	// AdminUserIDs 是**引导管理员**名单，按 SSO 的 user_id 列。
+	//
+	// 它解决的是一个循环依赖：要给人授 `permission:manage`，得先能调管理接口；
+	// 而调管理接口要求调用方已有 `permission:manage`。全新部署里没有任何人
+	// 有这个权限，管理面就永远进不去。
+	//
+	// 名单里的人始终被视为管理员，与权限表无关。这是运维信任根，和
+	// `jwt.secret` 同一级别 —— 能改配置文件的人本来就能改库。
+	//
+	// 留空是**合法**的（此时管理面只认权限表里的 `permission:manage`），
+	// 但全新部署会因此进不去，启动时会打一条 warn 说明怎么配。
+	AdminUserIDs []uint
 }
 
 // TicketConfig 是票据签发能力（`other.ticket` 段）。
@@ -188,6 +220,19 @@ func extractConfig(fc *frameconfig.Config) *Config {
 		cfg.Ticket.MaxTTL = time.Duration(toInt(v)) * time.Second
 	}
 
+	// 管理面鉴权（other.security 段）。
+	//
+	// 顺序有意义：SSOBaseURL 的回落目标在上一段才被赋值，所以这一段必须排在
+	// Ticket 之后。反过来写会静默拿到空字符串 —— 那种 bug 不会报错，只会让
+	// 管理面在「只配了 ticket.sso_base_url」的部署里 503。
+	cfg.Security.SSOBaseURL = fc.GetOtherString("security", "sso_base_url")
+	if cfg.Security.SSOBaseURL == "" {
+		cfg.Security.SSOBaseURL = cfg.Ticket.SSOBaseURL
+	}
+	if v, ok := fc.GetOtherPath("security", "admin_user_ids"); ok {
+		cfg.Security.AdminUserIDs = toUintSlice(v)
+	}
+
 	// 从框架 LogConfig 转换为 facade.LogConfig
 	cfg.Log = facade.LogConfig{
 		Provider:    "console",
@@ -221,6 +266,39 @@ func toInt(v interface{}) int {
 		}
 	}
 	return 0
+}
+
+// toUintSlice 把配置里读到的列表统一成 []uint。
+//
+// 与 toInt 同一个理由：yaml 解码出 []interface{} 里装 int，json 装 float64。
+// 非法/负数/0 一律丢掉 —— user_id 从 1 开始，0 不是「第一个用户」而是「没给」，
+// 留着会让「谁都没配」与「配了 0」看起来一样。
+func toUintSlice(v interface{}) []uint {
+	var out []uint
+	add := func(x interface{}) {
+		if n := toInt(x); n > 0 {
+			out = append(out, uint(n))
+		}
+	}
+	switch arr := v.(type) {
+	case []interface{}:
+		for _, x := range arr {
+			add(x)
+		}
+	case []int:
+		for _, x := range arr {
+			add(x)
+		}
+	case []uint:
+		for _, x := range arr {
+			add(x)
+		}
+	case []string:
+		for _, x := range arr {
+			add(x)
+		}
+	}
+	return out
 }
 
 // parseLogLevel 解析日志级别字符串
