@@ -71,7 +71,7 @@ func TestManageGuardUnavailableWhenSSOUnreachable(t *testing.T) {
 	// 127.0.0.1:9 是 discard 端口，本机正常情况没人监听。
 	// 注意本机连未监听端口不是立即拒绝，会挂到超时才断，
 	// 所以依赖 ssoauth 的 2s 超时（DefaultTimeout）。
-	manageAuth.confer(ssoauth.New("http://127.0.0.1:9"), nil, nil)
+	manageAuth.confer(ssoauth.New("http://127.0.0.1:9"), nil, nil, nil)
 
 	status, body := callGuard(t, http.MethodPost, "/api/role/create", "any-token")
 	if status != http.StatusServiceUnavailable {
@@ -93,7 +93,7 @@ func TestManageGuardCheckerMissingIsNotForbidden(t *testing.T) {
 	}))
 	defer fake.Close()
 
-	manageAuth.confer(ssoauth.New(fake.URL), nil, nil) // checker 故意给 nil
+	manageAuth.confer(ssoauth.New(fake.URL), nil, nil, nil) // checker 故意给 nil
 
 	status, body := callGuard(t, http.MethodPost, "/api/role/create", "tok")
 	if status != http.StatusServiceUnavailable {

@@ -50,15 +50,23 @@ package landcpermission
 // 运维会去找权限配置，实际问题在数据库。
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/LandcLi/landc-go/frame/pkg/response"
+	"github.com/LandcLi/landc-go/log/facade"
 
+	"github.com/LandcLi/LandcPermission/model"
 	"github.com/LandcLi/LandcPermission/service"
 )
 
@@ -101,6 +109,14 @@ type managePermissionChecker interface {
 	CheckPermission(userID uint, resource, action string) (bool, error)
 }
 
+// manageAuditor 是审计写入的最小能力（与 PermissionService 同一种窄接口做法）。
+//
+// 为什么审计放在中间件而不是各个控制器里：见 `model.ManageAudit` 的说明 ——
+// 记在 23 个控制器方法里，漏一个是静默的；记在这里，新端点自动被覆盖。
+type manageAuditor interface {
+	Record(entry *model.ManageAudit) error
+}
+
 // manageAuthority 是管理面鉴权当前持有的能力。
 //
 // 用可变持有而不是构造时注入：中间件在 `server.Engine().Use()` 时就装上了，
@@ -110,6 +126,7 @@ type manageAuthority struct {
 	mu       sync.RWMutex
 	verifier service.IdentityVerifier
 	checker  managePermissionChecker
+	auditor  manageAuditor
 	admins   map[uint]struct{}
 	// disabled 非空表示管理面不可用，内容是给调用方看的原因。
 	// 不能用「verifier == nil」表示：那既可能是「没配 SSO」，也可能是
@@ -120,7 +137,16 @@ type manageAuthority struct {
 var manageAuth = &manageAuthority{}
 
 // confer 装配管理面鉴权能力。admins 为空是合法的（只认权限表）。
-func (m *manageAuthority) confer(verifier service.IdentityVerifier, checker managePermissionChecker, admins []uint) {
+//
+// auditor 为 nil 时审计静默缺失 —— 装配处不该传 nil。之所以允许，
+// 是因为单测里只关心鉴权结论的用例没必要拖一个假审计器进来；
+// 生产装配路径（wireManageAuth）永远传真的。
+func (m *manageAuthority) confer(
+	verifier service.IdentityVerifier,
+	checker managePermissionChecker,
+	auditor manageAuditor,
+	admins []uint,
+) {
 	set := make(map[uint]struct{}, len(admins))
 	for _, id := range admins {
 		if id > 0 {
@@ -132,6 +158,7 @@ func (m *manageAuthority) confer(verifier service.IdentityVerifier, checker mana
 	defer m.mu.Unlock()
 	m.verifier = verifier
 	m.checker = checker
+	m.auditor = auditor
 	m.admins = set
 	m.disabled = ""
 }
@@ -142,6 +169,7 @@ func (m *manageAuthority) disable(reason string) {
 	defer m.mu.Unlock()
 	m.verifier = nil
 	m.checker = nil
+	m.auditor = nil
 	m.admins = nil
 	m.disabled = reason
 }
@@ -149,6 +177,7 @@ func (m *manageAuthority) disable(reason string) {
 type manageSnapshot struct {
 	verifier service.IdentityVerifier
 	checker  managePermissionChecker
+	auditor  manageAuditor
 	admins   map[uint]struct{}
 	disabled string
 }
@@ -156,7 +185,7 @@ type manageSnapshot struct {
 func (m *manageAuthority) snapshot() manageSnapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return manageSnapshot{m.verifier, m.checker, m.admins, m.disabled}
+	return manageSnapshot{m.verifier, m.checker, m.auditor, m.admins, m.disabled}
 }
 
 // canManage 判断某个用户是否有管理权限。
@@ -185,6 +214,15 @@ func manageGuard() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+
+		started := time.Now()
+		// 请求 id 先备好：审计要用它把「这条记录」和「这次请求的其他日志」
+		// 串起来，出事时靠它把一次调用拼完整。
+		requestID := ensureRequestID(c)
+		// 请求体在绑定前抓一份。理由：审计要回答「给谁授了什么」，
+		// 而绑定之后 c.Request.Body 已被读空 —— 那时候再想抓就晚了。
+		// 抓完必须原样放回，否则控制器拿到空 body、所有管理端点全 400。
+		body := captureJSONBody(c)
 
 		snap := manageAuth.snapshot()
 		if snap.disabled != "" {
@@ -221,12 +259,17 @@ func manageGuard() gin.HandlerFunc {
 			response.ErrorWithHTTPStatus(c, http.StatusServiceUnavailable,
 				response.CodeDatabaseError, "查询管理权限失败："+err.Error())
 			c.Abort()
+			// 身份已确认、结论却是「问不到」—— 仍然留痕：这次改动没发生，
+			// 但「谁在什么时候试图改动、系统当时是坏的」正是复盘要看的东西。
+			snap.audit(c, identity, started, requestID, body)
 			return
 		}
 		if !allowed {
 			response.Forbidden(c, "没有管理权限（需要 "+ManageResource+":"+ManageAction+
 				"，或由 other.security.admin_user_ids 指定）")
 			c.Abort()
+			// 越权尝试是审计里最该被翻到的一类记录，必须留。
+			snap.audit(c, identity, started, requestID, body)
 			return
 		}
 
@@ -235,7 +278,104 @@ func manageGuard() gin.HandlerFunc {
 		c.Set("user_id", identity.UserID)
 		c.Set("username", identity.Username)
 		c.Next()
+
+		snap.audit(c, identity, started, requestID, body)
 	}
+}
+
+// audit 在请求结束后追加一条审计。
+//
+// 状态码取自 `c.Writer`，所以必须在响应写完、放到最后调用 —— 提前取会拿到 200，
+// 把一次 403 记成「成功」。这是本文件里唯一容易写错的地方。
+func (s manageSnapshot) audit(
+	c *gin.Context,
+	identity *service.CallerIdentity,
+	started time.Time,
+	requestID, body string,
+) {
+	if s.auditor == nil {
+		return
+	}
+	status := c.Writer.Status()
+	entry := &model.ManageAudit{
+		ActorID:    identity.UserID,
+		ActorName:  identity.Username,
+		Method:     c.Request.Method,
+		Path:       c.Request.URL.Path,
+		Status:     status,
+		Allowed:    status < http.StatusBadRequest,
+		RequestID:  requestID,
+		Body:       body,
+		DurationMS: time.Since(started).Milliseconds(),
+	}
+	if err := s.auditor.Record(entry); err != nil {
+		// 审计写不进去不改请求结果（授权已经生效了，回滚更糟），
+		// 但必须喊出来：静默丢审计比没有审计更危险 —— 出事时以为有账可查。
+		facade.Errorf("管理动作审计写入失败（操作已生效，但没留下记录）：path=%s actor=%d status=%d err=%v",
+			entry.Path, entry.ActorID, entry.Status, err)
+	}
+}
+
+// ensureRequestID 取调用方自带的 `X-Request-Id`，没有就生成一个，并写回响应头。
+//
+// 写回响应头是给调用方的把手：他那边出问题时能把这个 id 交给运维，
+// 运维拿它一次查出这次调用的审计与日志，不必靠时间戳猜是哪一次。
+func ensureRequestID(c *gin.Context) string {
+	if v := strings.TrimSpace(c.GetHeader("X-Request-Id")); v != "" {
+		return v
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	id := hex.EncodeToString(b[:])
+	c.Header("X-Request-Id", id)
+	return id
+}
+
+// captureJSONBody 抓一份请求体并原样放回，供审计使用。
+//
+// 只抓 JSON：管理端点的入参都是结构化 JSON，别的内容类型抓下来只会把
+// 二进制垃圾存进审计表。超过上限的部分丢弃并标记，避免「一次坏请求把
+// 审计表撑大」。
+func captureJSONBody(c *gin.Context) string {
+	if c.Request == nil || c.Request.Body == nil {
+		return ""
+	}
+	if !strings.Contains(c.ContentType(), "application/json") {
+		return ""
+	}
+
+	const max = model.ManageAuditBodyMax
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, max+1))
+	// 无论读成功与否都把读到的东西放回去：读失败时也得让下游拿到一个
+	// 可读的 body（空），而不是一个已经被消费掉一半的 reader。
+	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+	if err != nil {
+		return ""
+	}
+
+	truncated := false
+	if len(raw) > max {
+		raw = raw[:max]
+		truncated = true
+	}
+	out := redactSecrets(string(raw))
+	if truncated {
+		out += "…(截断)"
+	}
+	return out
+}
+
+// sensitiveJSONField 匹配常见的凭据字段名。
+//
+// 管理端点目前没有密码类入参，但审计表是长期留存的东西：将来某个端点
+// 加上「设置密钥」时，这里要替它兜住 —— 审计表泄露不该等于凭据泄露。
+var sensitiveJSONField = regexp.MustCompile(
+	`(?i)"(password|passwd|pwd|secret|token|credential|api[_-]?key|private[_-]?key)"\s*:\s*"[^"]*"`)
+
+func redactSecrets(s string) string {
+	return sensitiveJSONField.ReplaceAllString(s, `"${1}":"***"`)
 }
 
 // bearerToken 从 Authorization 头取出 Bearer 令牌。

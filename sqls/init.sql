@@ -66,6 +66,29 @@ CREATE TABLE IF NOT EXISTS `user_permissions` (
     KEY `idx_expire_at` (`expire_at`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
+-- 管理动作审计：append-only，一条管理请求一行。
+-- 生产环境若关闭 database.auto_migrate，必须手工执行本段，否则审计写入会失败
+-- （失败只记 error 日志、不影响请求结果 —— 那意味着「看起来一切正常，账本却在丢」）。
+CREATE TABLE IF NOT EXISTS `manage_audits` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `actor_id` BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'SSO 自省的 user_id，0=身份异常',
+    `actor_name` VARCHAR(128) DEFAULT '' COMMENT 'SSO 用户名快照，防改名后无法追溯',
+    `method` VARCHAR(8) DEFAULT '',
+    `path` VARCHAR(200) NOT NULL DEFAULT '',
+    `status` INT NOT NULL DEFAULT 0 COMMENT '最终写回的 HTTP 状态码',
+    `allowed` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '0=被拒（403/400/5xx）',
+    `request_id` VARCHAR(64) DEFAULT '' COMMENT '与响应头 X-Request-Id 一致',
+    `body` VARCHAR(2048) DEFAULT '' COMMENT '请求体原文，已脱敏、已截断',
+    `duration_ms` BIGINT NOT NULL DEFAULT 0,
+    `created_at` DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (`id`),
+    KEY `idx_actor_id` (`actor_id`),
+    KEY `idx_path` (`path`),
+    KEY `idx_allowed` (`allowed`),
+    KEY `idx_request_id` (`request_id`),
+    KEY `idx_created_at` (`created_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
 -- Default roles
 INSERT INTO
     `roles` (`name`, `code`, `description`)

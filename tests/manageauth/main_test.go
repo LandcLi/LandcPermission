@@ -78,10 +78,11 @@ other:
 `
 
 var (
-	once sync.Once
-	base string // 被测服务的地址
-	sso  *httptest.Server
-	work string
+	once   sync.Once
+	base   string      // 被测服务的地址
+	engine *gin.Engine // 被测引擎，供路由断言使用
+	sso    *httptest.Server
+	work   string
 )
 
 // TestMain 起假 SSO、写配置、走完整生产入口（InitWithConfig）起服务。
@@ -118,7 +119,8 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "InitWithConfig: %v\n", err)
 		os.Exit(1)
 	}
-	httpSrv := httptest.NewServer(server.Engine())
+	engine = server.Engine()
+	httpSrv := httptest.NewServer(engine)
 	base = httpSrv.URL
 
 	code := m.Run()

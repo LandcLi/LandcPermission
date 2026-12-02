@@ -17,6 +17,8 @@ import (
 	"github.com/LandcLi/landc-go/frame/pkg/web"
 	"github.com/LandcLi/landc-go/log/facade"
 
+	manageauditapi "github.com/LandcLi/LandcPermission/api/manageaudit"
+	manageauditv1 "github.com/LandcLi/LandcPermission/api/manageaudit/v1"
 	"github.com/LandcLi/LandcPermission/api/permission"
 	permissionv1 "github.com/LandcLi/LandcPermission/api/permission/v1"
 	"github.com/LandcLi/LandcPermission/api/role"
@@ -178,6 +180,8 @@ func manageEndpointPaths() []string {
 		&permissionv1.GetUserEffectivePermissionsRequest{},
 		&permissionv1.CheckPermissionRequest{},
 		&permissionv1.CheckPermissionWithContextRequest{},
+		// 管理动作审计（路径落在 /api/permission/ 下，按前缀被 manageGuard 接管）
+		&manageauditv1.ListAuditsRequest{},
 		// role
 		&rolev1.CreateRoleRequest{},
 		&rolev1.UpdateRoleRequest{},
@@ -219,15 +223,32 @@ func ticketEndpointPaths() []string {
 }
 
 // RegisterToRouter 把本系统的控制器注册到 server（独立部署使用）。
+// controllerInstances 返回本服务全部控制器的实例。
+//
+// # 为什么要有这个函数
+//
+// 控制器有两条注册路径：独立部署走 `RegisterToRouter(server)`，库模式走
+// `RegisterHandlers(router)`。两边各抄一份清单，就必然出现「新增端点只加
+// 了一处」—— 症状是库模式下那个端点 404，而独立部署一切正常，最难查的
+// 那种不一致。本次加审计端点时这个坑当场就踩了：只改了 RegisterHandlers，
+// 走 InitWithConfig 的测试立刻 404。
+//
+// 所以清单只留一份，两条路径都从这里取。顺序即路由注册顺序（同名路由的
+// 冲突判定依赖它，别随手调整）。
+func controllerInstances() []interface{} {
+	return []interface{}{
+		role.GetRoleController(),
+		permission.GetPermissionController(),
+		ticketapi.GetTicketController(),
+		manageauditapi.GetAuditController(),
+	}
+}
+
 func RegisterToRouter(server *web.Server) error {
-	if err := server.RegisterHandler(role.GetRoleController()); err != nil {
-		return fmt.Errorf("注册 role 控制器失败: %w", err)
-	}
-	if err := server.RegisterHandler(permission.GetPermissionController()); err != nil {
-		return fmt.Errorf("注册 permission 控制器失败: %w", err)
-	}
-	if err := server.RegisterHandler(ticketapi.GetTicketController()); err != nil {
-		return fmt.Errorf("注册 ticket 控制器失败: %w", err)
+	for _, c := range controllerInstances() {
+		if err := server.RegisterHandler(c); err != nil {
+			return fmt.Errorf("注册控制器失败(%T): %w", c, err)
+		}
 	}
 	return nil
 }
@@ -240,14 +261,10 @@ func RegisterToRouter(server *web.Server) error {
 // 把 `TicketEndpointPaths()` 加进自己的跳过列表 —— 这是库模式的已知约束，
 // 不是 bug。独立部署（InitWithConfig）没有这个问题。
 func RegisterHandlers(router gin.IRouter) error {
-	if _, err := web.RegisterHandlers(router, role.GetRoleController()); err != nil {
-		return fmt.Errorf("注册 role 控制器失败: %w", err)
-	}
-	if _, err := web.RegisterHandlers(router, permission.GetPermissionController()); err != nil {
-		return fmt.Errorf("注册 permission 控制器失败: %w", err)
-	}
-	if _, err := web.RegisterHandlers(router, ticketapi.GetTicketController()); err != nil {
-		return fmt.Errorf("注册 ticket 控制器失败: %w", err)
+	for _, c := range controllerInstances() {
+		if _, err := web.RegisterHandlers(router, c); err != nil {
+			return fmt.Errorf("注册控制器失败(%T): %w", c, err)
+		}
 	}
 	return nil
 }
@@ -303,6 +320,7 @@ func wireManageAuth(cfg *config.Config) {
 	manageAuth.confer(
 		ssoauth.New(cfg.Security.SSOBaseURL),
 		service.GetPermissionService(),
+		service.GetManageAuditService(),
 		cfg.Security.AdminUserIDs,
 	)
 
@@ -485,6 +503,7 @@ func Models() []interface{} {
 		&model.UserPermission{},
 		&model.IssuedTicket{},
 		&model.Revocation{},
+		&model.ManageAudit{},
 	}
 }
 
