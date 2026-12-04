@@ -369,7 +369,11 @@ curl 'http://127.0.0.1:8082/api/permission/audit/list?actor_id=42' \
 
 每条响应都带 `X-Request-Id`（调用方自己传了就沿用），用它可以一次把「这次调用的审计 + 服务日志」对上。
 
-> 生产环境若关闭 `database.auto_migrate`，要手工执行 `sqls/init.sql` 里 `manage_audits` 那段建表语句。否则审计写入会失败 —— 失败只记 error 日志、不影响请求结果，表现为「一切正常，账本在丢」。
+> 生产环境若关闭 `database.auto_migrate`，要手工执行 `sqls/init.sql` 里 `manage_audits`、`issued_tickets`、`ticket_revocations` 三段建表语句。否则对应写入会失败 —— 失败只记 error 日志、不影响请求结果，表现为「一切正常，账本在丢」。
+
+表会一直长，清理用 `sqls/retention.sql`（手工执行，默认保留 180 天，改文件开头的两个 `SET` 即可）。服务里没有「删审计」的能力，这是刻意的。
+
+**撤销表不能按时间盲删**：撤销文件是全量导出的，删掉一条未过期票的撤销记录，等于让那张票重新可用。脚本先按「对应票已过期」筛撤销，再清签发记录，且长期票对应的撤销永不清理。执行完要**重启 LandcPermission**，让它全量重写撤销文件给数据平面。
 
 ## 权限模型
 

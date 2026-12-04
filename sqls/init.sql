@@ -89,8 +89,44 @@ CREATE TABLE IF NOT EXISTS `manage_audits` (
     KEY `idx_created_at` (`created_at`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
+-- 票据签发记录：只存字段，不存票原文（票是 bearer 凭据，入库等于泄露即可用）。
+-- 生产若关闭 database.auto_migrate，必须手工执行本段 —— 否则票据写入会失败，
+-- 而且与审计一样只记 error 日志、不影响请求结果，表现为「签票成功但库里没有」。
+CREATE TABLE IF NOT EXISTS `issued_tickets` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `nonce` VARCHAR(64) NOT NULL COMMENT '撤销表的定位键，也是票的唯一标识',
+    `subject_kind` VARCHAR(16) NOT NULL,
+    `subject_id` VARCHAR(128) NOT NULL,
+    `on_behalf_of` VARCHAR(128) DEFAULT '' COMMENT '代谁操作；本人申请时为空',
+    `capabilities` VARCHAR(2000) NOT NULL COMMENT '能力原文，如 note:read?created_after=-30d',
+    `issued_at` BIGINT NOT NULL COMMENT 'unix 秒，与票内字段一致（不做时区转换）',
+    `expires_at` BIGINT DEFAULT NULL COMMENT 'unix 秒；NULL=长期票',
+    `caller_token_fp` VARCHAR(32) DEFAULT '' COMMENT '签发令牌的 sha256 前 8 字节（hex）',
+    `created_at` DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_nonce` (`nonce`),
+    KEY `idx_subject_id` (`subject_id`),
+    KEY `idx_on_behalf_of` (`on_behalf_of`),
+    KEY `idx_issued_at` (`issued_at`),
+    KEY `idx_expires_at` (`expires_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- 撤销记录：与签发记录分表 —— 撤销是独立事件（谁撤的、为什么），
+-- 一个 revoked 字段表达不了。数据平面按 nonce 导出这个文件，
+-- 所以删行等于「撤销失效」，清理策略必须比票据本身的寿命更保守。
+CREATE TABLE IF NOT EXISTS `ticket_revocations` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `nonce` VARCHAR(64) NOT NULL,
+    `reason` VARCHAR(500) DEFAULT '',
+    `revoked_by` VARCHAR(128) DEFAULT '' COMMENT '执行撤销的 SSO subject',
+    `revoked_at` DATETIME(3) NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_nonce` (`nonce`),
+    KEY `idx_revoked_at` (`revoked_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
 -- Default roles
-INSERT INTO
+INSERT IGNORE INTO
     `roles` (`name`, `code`, `description`)
 VALUES (
         'Super Admin',
@@ -109,7 +145,7 @@ VALUES (
     );
 
 -- Default permissions
-INSERT INTO
+INSERT IGNORE INTO
     `permissions` (
         `name`,
         `code`,
@@ -154,13 +190,13 @@ VALUES (
     );
 
 -- Assign all permissions to super_admin
-INSERT INTO
+INSERT IGNORE INTO
     `role_permissions` (`role_id`, `permission_id`)
 SELECT 1, id
 FROM `permissions`;
 
 -- Assign user read/write to user role
-INSERT INTO
+INSERT IGNORE INTO
     `role_permissions` (`role_id`, `permission_id`)
 VALUES (3, 2),
     (3, 3);
