@@ -124,6 +124,11 @@ go run ./cmd/api
 默认使用 SQLite，首次启动自动在 `data/landc_permission.db` 建表
 （`database.auto_migrate: true`），无需 MySQL / Redis。
 
+> **这段只能起一个「不签票」的服务。** `config.example.yaml` 里的 `other.ticket`
+> 整段是注释，直接 `cp` 过来的配置**没有** `sso_base_url` / `private_key_file`，
+> 于是 `/api/ticket/issue` 会返回 503。要签票先按「接入一个新应用」那节配好这一段，
+> 或直接用 `tooling/deploy-local.sh`（它一次生成密钥、写配置、起服务并打印数据平面的 env）。
+
 ```bash
 curl http://127.0.0.1:8082/health
 ```
@@ -229,39 +234,62 @@ curl -X POST $PERM/api/permission/grant-direct \
 
 ### 第 1~4 步（应用）：四次调用
 
+> **数据平面在哪**：`note-cli` 属于 LandcNote，代码在 **`feat/rust-core` 分支**
+> —— 默认的 `main` 只有 Flutter 端，**没有 `rust/`，也没有 `note-cli`**。
+> 构建：`git clone -b feat/rust-core <LandcNote> && cd LandcNote/rust && cargo build -p note-cli`，
+> 产物在 `rust/target/debug/note-cli`。（2026-12-05 盲测：按默认分支 clone 的人会在
+> 「准备 note-cli」这一步直接卡住，且报错不会把他引向「换分支」。）
+
 ```bash
 # 1 令牌：走 SSO 登录拿，形如 Authorization: Bearer <token>
+#   本地没有 SSO 实例时：用 tooling/onboard-drill.sh 起的假 SSO（tests/e2e/fakesso），
+#   令牌用它的 agent-token，并让 --admin-ids 指向该令牌解析出的 user。
 # 2 公钥（不需要鉴权，谁都能取）
-curl $PERM/api/ticket/publickey
-# → {"code":10000,"data":{"pubkey":"<64 hex>"}}
+curl $PERM/api/ticket/pubkey
+# → 字段是 data.public_key（64 hex）+ data.algorithm="ed25519"
 
 # 3 换票：capabilities 不能超出第 0 步授过的范围，否则整张拒签（40300）
 curl -X POST $PERM/api/ticket/issue \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"capabilities":[{"resource":"note","action":"read"}],"ttl_seconds":3600}'
+  -d '{"capabilities":[{"resource":"note","actions":["read"]}],"ttl_seconds":3600}'
 
 # 4 用票读数据（数据平面，note-cli 是数据平面的客户端）
-note-cli search "关键词" --ticket <票> --pubkey <公钥>
+note-cli search "关键词" --ticket <票> --pubkey <公钥> --revocations <撤销表文件>
 ```
+
+**第 3 步的 `actions` 是数组，不是 `action`。** 权限定义（第 0 步）用的是单数
+`"action":"read"`，票的 capabilities 用的是复数 `"actions":["read"]` —— 把前者的形状
+抄到后者会被拒：`40001 票据请求不合法: capabilities[0].actions 不能为空`。
 
 完整可运行版本见 `examples/minimal-app/main.go`——**只有标准库，零依赖**。
 那是刻意为之：如果接入需要先理解一套 SDK，「一天接完」就不成立。
 
-### 四个会绊住你的地方
+### 五个会绊住你的地方
 
 1. **两个平面的封套不一样。** 控制平面（本服务）是 `{code, data}`，`code=10000`
    表示成功（不是 `0`）；数据平面（note-cli / 数据服务）是 `{ok, data}`。
    按 `code==0` 判成功会把「全红」看成「全绿」。
-2. **公钥要单独取。** 它不在换票的响应里，`GET /api/ticket/publickey`。
+2. **公钥要单独取。** 它不在换票的响应里，`GET /api/ticket/pubkey`（字段 `data.public_key`）。
+   写成 `/publickey` 会得到 401 —— 那个路径不存在，但被鉴权中间件先拦了，
+   看起来像「令牌不对」，实际是路径不对。
 3. **票的有效期会被令牌钳制。** 你申请 12 小时、令牌只剩 30 分钟，票就只有 30 分钟。
    请求超了上限会被钳制并在响应里说明，不会报错。
-4. **撤销表是文件。** 数据平面启动时读 `--revocations` 指向的那份；跨机部署时
-   要确保它能读到，否则数据平面 fail-closed，所有票都被拒（看起来像「签票坏了」）。
+4. **撤销表是文件，而且对 `note-cli` 是必填的。** 带 `--ticket` 就必须同时给
+   `--revocations <文件>` 或设 `LANDC_REVOCATIONS`：数据平面**不猜默认路径**（猜错等于
+   放行），所以不给会直接报 usage 错误。跨机部署时要确保这份文件可读，否则数据平面
+   fail-closed，所有票都被拒（看起来像「签票坏了」）。
+   **撤销表由谁生成**：控制平面启动时把库里的撤销记录全量写成这个文件
+   （`deploy-local.sh` 会打印它的路径），不是手工维护的。
+5. **私钥从哪来。** `other.ticket.private_key_file` 要的是 **32 字节 seed 的 hex（64 字符）**，
+   用 `cargo run -p ticket-issue -- keygen --out ./keys/note-ticket.key` 生成
+   （`ticket-issue` 在 LandcNote 的 `rust/` 下）；`deploy-local.sh` 会自动做这一步并复用已有私钥
+   —— 换私钥等于旧票全废，所以它不会「再跑一次就换一把」。
 
 ### 错误码对照
 
 | 码 | 含义 | 该做什么 |
 |---|---|---|
+| 40001 | 请求体不合法（如 `capabilities[0].actions` 为空） | 按上面「第 1~4 步」的形状改：`actions` 是数组，不是 `action` |
 | 40100 | 未授权（管理接口） | 令牌无效或过期，重新登录 |
 | 40300 | 禁止 / 申请的能力超出授权 | 管理接口：找管理员授权；换票：确认 `capabilities` 在已授范围内 |
 | 50002 | 依赖服务不可达（SSO / 数据库） | 找运维，不是权限问题 |
