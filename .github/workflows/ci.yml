@@ -39,6 +39,21 @@ jobs:
       - name: Go version consistency
         run: bash tooling/check-go-version.sh
 
+      # 文档契约：README 里的端点、方法、错误码、字段名必须与代码一致。
+      #
+      # 起因是两次准第三方盲测抓出三处「照抄必错」（`/publickey`、`data.pubkey`、
+      # `capabilities.action`），而 `tooling/e2e-ticket.sh` 一直绿 —— 因为它读的是
+      # 真实字段名。**能执行的契约会自我保护，散文不会**，所以把散文里最关键的
+      # 那部分变成断言，让「文档过期」在这里红，而不是等下一个外部开发者照抄失败。
+      #
+      # 需要 go mod download：框架（landc-go）定义的错误码 40001/50002 等要从模块
+      # 源码里读，否则脚本会把「框架的码」误判成「文档编的码」。
+      - name: Download modules (for doc contract)
+        run: go mod download
+
+      - name: Doc contract (README vs code)
+        run: python3 tooling/check-doc-contract.py
+
       - name: go vet
         run: go vet ./...
 
