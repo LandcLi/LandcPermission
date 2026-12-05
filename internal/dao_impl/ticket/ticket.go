@@ -109,6 +109,24 @@ func (d *ticketDAOImpl) ListIssued(q dao.TicketQuery) ([]model.IssuedTicket, err
 	return rows, nil
 }
 
+// ActiveIssuedBySubject 返回该主体名下仍可能生效的签发记录。
+//
+// 长期票的 expires_at 是 NULL（不是 0）—— 手写 `expires_at > ?` 会把它们
+// 整批漏掉，而长期票恰恰是「注销后还能用」里最严重的那一类。所以条件必须
+// 写成 `IS NULL OR >`。
+func (d *ticketDAOImpl) ActiveIssuedBySubject(subject string, now int64) ([]model.IssuedTicket, error) {
+	var rows []model.IssuedTicket
+	err := db.GetDB().Model(&model.IssuedTicket{}).
+		Where("(subject_id = ? OR on_behalf_of = ?)", subject, subject).
+		Where("expires_at IS NULL OR expires_at > ?", now).
+		Order("id asc").
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
 func (d *ticketDAOImpl) RevocationsByNonces(nonces []string) (map[string]model.Revocation, error) {
 	out := make(map[string]model.Revocation, len(nonces))
 	if len(nonces) == 0 {

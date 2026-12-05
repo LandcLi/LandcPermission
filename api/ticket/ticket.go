@@ -29,6 +29,9 @@ type TicketController interface {
 	// Revoke 撤销一张票。只能撤自己的。
 	Revoke(ctx *gin.Context, req *v1.RevokeTicketRequest) (*v1.RevokeTicketResponse, error)
 
+	// RevokeAccount 撤销账号名下全部未过期票（服务间调用，X-Service-Key 鉴权）。
+	RevokeAccount(ctx *gin.Context, req *v1.RevokeAccountRequest) (*v1.RevokeAccountResponse, error)
+
 	// PublicKey 取签发公钥。不需要令牌 —— 公钥本来就是公开信息，
 	// 而且数据平面在配 `--pubkey` 时就要拿到它。
 	PublicKey(ctx *gin.Context, req *v1.PublicKeyRequest) (*v1.PublicKeyResponse, error)

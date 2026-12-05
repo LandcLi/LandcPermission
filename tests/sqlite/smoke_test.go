@@ -42,6 +42,8 @@ other:
   server:
     gin_mode: "test"
     use_default_route: true
+  service_auth:
+    key: "test-service-key"
 `
 
 // setupSQLiteEnv 用临时目录中的 SQLite 完成一次完整初始化。

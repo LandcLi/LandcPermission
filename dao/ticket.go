@@ -27,6 +27,20 @@ type TicketDAO interface {
 	// ListIssued 按条件查签发记录，**按 id 倒序**（最近的在前）。
 	ListIssued(q TicketQuery) ([]model.IssuedTicket, error)
 
+	// ActiveIssuedBySubject 返回某个主体仍可能生效的签发记录（未过期）。
+	//
+	// 「主体」同时命中 subject_id 与 on_behalf_of：agent 代用户换出来的票，
+	// subject 是 agent、on_behalf_of 是用户。账号注销/改密要让「以这个人为凭据
+	// 的一切」停下来，只撤 subject_id 会漏掉那批代持票 —— 而代持票恰恰是
+	// 生命周期最长、最容易被忘掉的那些。
+	//
+	// 已撤销的记录也一并返回：撤销是幂等的（ON CONFLICT DO NOTHING），
+	// 调用方按返回值统计「这次新撤了几张」。在这里 left join 撤销表只会让
+	// SQL 变长，省不下任何一次写。
+	//
+	// now 是 unix 秒，由调用方给，便于测试构造过期/未过期两种情形。
+	ActiveIssuedBySubject(subject string, now int64) ([]model.IssuedTicket, error)
+
 	// RevocationsByNonces 一次取一批 nonce 的撤销记录，返回 nonce → 记录的映射。
 	// 不存在于映射里的即「未撤销」。
 	//

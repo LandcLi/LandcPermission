@@ -210,6 +210,7 @@ func ticketEndpointPaths() []string {
 	reqs := []interface{}{
 		&ticketv1.IssueTicketRequest{},
 		&ticketv1.RevokeTicketRequest{},
+		&ticketv1.RevokeAccountRequest{},
 		&ticketv1.PublicKeyRequest{},
 		&ticketv1.AuditRequest{},
 	}
@@ -430,6 +431,15 @@ func wireTicket(cfg *config.Config) error {
 	// 之后的每一次撤销都无法传给数据平面，等于「撤销了但不生效」。
 	if _, err := service.GetTicketService().ExportRevocations(); err != nil {
 		return fmt.Errorf("票据撤销表初始化失败（数据平面读不到撤销表会拒绝所有票）: %w", err)
+	}
+
+	// 级联撤销端点（/api/ticket/revoke-account）的入站密钥。
+	//
+	// 这里只 warn 不拦启动：没配密钥时该端点恒 401，票据体系其余部分照常工作。
+	// 但「注销不撤票」会悄悄回来 —— 而它正是 D053 要关掉的洞，所以必须留一条
+	// 能被搜到的日志，否则表现成「注销了，旧票还能读」的幽灵问题。
+	if cfg.ServiceAuth.Key == "" {
+		facade.Warnf("other.service_auth.key 未配置：/api/ticket/revoke-account 将恒返回 401，账号注销/改密不会级联撤销已签发的票（D053）")
 	}
 	return nil
 }

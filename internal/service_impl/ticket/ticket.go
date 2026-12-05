@@ -257,8 +257,74 @@ func (s *ticketServiceImpl) Revoke(ctx context.Context, token string, req servic
 	}, nil
 }
 
-// 审计权限点。这是 Permission 自己资源表里的名字，**不是票协议内的能力** ——
-// 协议白名单只有 note/notebook/folder/task/task_list。同一个词在两处出现，
+// RevokeAccount 撤销账号名下的全部未过期票（见 service.TicketService 的说明）。
+//
+// 三处刻意的选择：
+//
+//  1. **不做身份校验**。调用方是账号系统的服务间调用，控制层用共享密钥
+//     钉死入口；在这里再验一遍令牌没有对象可验（用户可能已经不存在）。
+//  2. **一条条写撤销记录，而不是加「主体级撤销」**。数据平面只认 nonce 集合
+//     （`--revocations` 文件里一行一个），新增主体级语义要同步改 Rust 侧协议；
+//     那是一次跨语言的协议变更，收益只是少几行文件。等撤销表真的涨到读不动
+//     再说（当前量级：一天几百张）。
+//  3. **导出失败必须报错**。库写成功但文件没重写 = 数据平面看不到，等于没撤；
+//     这和单张撤销是同一条纪律（见 Revoke）。
+func (s *ticketServiceImpl) RevokeAccount(ctx context.Context, userID uint, reason string) (*service.RevokeAccountResult, error) {
+	if err := s.Ready(); err != nil {
+		return nil, err
+	}
+	if userID == 0 {
+		return nil, fmt.Errorf("%w: user_id 必须大于 0", service.ErrTicketBadRequest)
+	}
+
+	subject := fmt.Sprintf("u-%d", userID)
+	now := time.Now().Unix()
+
+	rows, err := s.store.ActiveIssuedBySubject(subject, now)
+	if err != nil {
+		return nil, err
+	}
+
+	revokedBy := "account-hook"
+	if r := strings.TrimSpace(reason); r != "" {
+		revokedBy = "account-hook:" + r
+	}
+
+	result := &service.RevokeAccountResult{Subject: subject, Active: len(rows)}
+	for _, row := range rows {
+		created, err := s.store.Revoke(&model.Revocation{
+			Nonce:     row.Nonce,
+			Reason:    reason,
+			RevokedBy: revokedBy,
+			RevokedAt: time.Now(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if created {
+			result.Revoked++
+		} else {
+			result.AlreadyRevoked++
+		}
+	}
+
+	// 一张票都没有时也要导出一次：撤销表可能因为别的原因落后于库
+	// （手工改过、上次导出失败），借这次调用把它对齐是免费的。
+	exported, err := s.ExportRevocations()
+	if err != nil {
+		return nil, fmt.Errorf("撤销已入库，但撤销表导出失败（数据平面暂时看不到这次撤销）: %w", err)
+	}
+	result.Exported = exported
+
+	nonces, err := s.store.AllRevokedNonces()
+	if err != nil {
+		return nil, err
+	}
+	result.RevocationCount = len(nonces)
+	return result, nil
+}
+
+// 审计权限点。这是 Permission 自己资源表里的名字，**不是票协议内的能力** ——// 协议白名单只有 note/notebook/folder/task/task_list。同一个词在两处出现，
 // 但申请 `ticket:read` 的票会被协议层拒，二者互不相干。
 const (
 	auditResource = "ticket"

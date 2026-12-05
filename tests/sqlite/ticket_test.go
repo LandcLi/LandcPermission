@@ -938,3 +938,109 @@ func TestAuditRequiresIdentity(t *testing.T) {
 		t.Fatalf("无有效身份时应返回 ErrIdentityInvalid，实际: %v", err)
 	}
 }
+
+// ---------------- 按账号批量撤销（D053）----------------
+//
+// 这组的判据是「注销/改密之后，以这个人为凭据的东西全停」：
+//   - 本人换的票（subject_id = u-42）要撤
+//   - agent 代他换的票（on_behalf_of = u-42）也要撤 —— 漏掉这类，
+//     等于「注销了但代理还在替他读」
+//   - 别人的票不能碰（撤多了是拒绝服务面）
+//   - 已过期的票不用撤（撤了只是给撤销表增加噪音）
+
+func TestRevokeAccountCoversOwnAndAgentTicketsOnly(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{"note:read": true}}
+	file := setupTicketWith(t, perms, fakeIdentity{byToken: map[string]*service.CallerIdentity{
+		"tok-user":  {UserID: 42, Username: "alice", ExpiresAt: 4000000000},
+		"tok-agent": {UserID: 42, Username: "alice", ClientID: "cli-abc", ExpiresAt: 4000000000},
+		"tok-other": {UserID: 7, Username: "bob", ExpiresAt: 4000000000},
+	}})
+
+	issueWith := func(tok string) *service.IssueResult {
+		t.Helper()
+		res, err := service.GetTicketService().Issue(context.Background(), tok, service.IssueRequest{
+			Capabilities: sampleCaps(),
+		})
+		if err != nil {
+			t.Fatalf("Issue(%s): %v", tok, err)
+		}
+		return res
+	}
+
+	ownA := issueWith("tok-user")
+	ownB := issueWith("tok-user")
+	agentTicket := issueWith("tok-agent")
+	otherTicket := issueWith("tok-other")
+
+	// 一张过期的 u-42 票：不计入「未过期」，也不该被撤。
+	expired := int64(1000)
+	if err := framedb.GetDB().Create(&model.IssuedTicket{
+		Nonce:        "expired-nonce-0001",
+		SubjectKind:  "user",
+		SubjectID:    "u-42",
+		Capabilities: "note:read",
+		IssuedAt:     expired - 3600,
+		ExpiresAt:    &expired,
+	}).Error; err != nil {
+		t.Fatalf("写过期票: %v", err)
+	}
+
+	res, err := service.GetTicketService().RevokeAccount(context.Background(), 42, "account-deactivated")
+	if err != nil {
+		t.Fatalf("RevokeAccount: %v", err)
+	}
+	if res.Subject != "u-42" {
+		t.Errorf("subject 应为 u-42，实际 %q", res.Subject)
+	}
+	if res.Active != 3 {
+		t.Errorf("未过期票应为 3 张（本人 2 + 代持 1），实际 %d", res.Active)
+	}
+	if res.Revoked != 3 {
+		t.Errorf("应新撤 3 张，实际 %d", res.Revoked)
+	}
+
+	for _, n := range []string{ownA.Nonce, ownB.Nonce, agentTicket.Nonce} {
+		revoked, err := dao.GetTicketDAO().IsRevoked(n)
+		if err != nil {
+			t.Fatalf("IsRevoked(%s): %v", n, err)
+		}
+		if !revoked {
+			t.Errorf("nonce=%s 应已撤销", n)
+		}
+	}
+	if revoked, _ := dao.GetTicketDAO().IsRevoked(otherTicket.Nonce); revoked {
+		t.Error("别人的票被撤了：这是越权（拒绝服务面）")
+	}
+	if revoked, _ := dao.GetTicketDAO().IsRevoked("expired-nonce-0001"); revoked {
+		t.Error("已过期的票不该被写进撤销表")
+	}
+
+	// 撤销表文件里必须能看到这三张 —— 否则数据平面照旧放行。
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("读撤销表: %v", err)
+	}
+	for _, n := range []string{ownA.Nonce, ownB.Nonce, agentTicket.Nonce} {
+		if !strings.Contains(string(raw), n) {
+			t.Errorf("撤销表缺少 %s：数据平面看不到这次撤销", n)
+		}
+	}
+
+	// 幂等：第二次调用不该重复计数，也不该报错。
+	again, err := service.GetTicketService().RevokeAccount(context.Background(), 42, "account-deactivated")
+	if err != nil {
+		t.Fatalf("RevokeAccount 第二次: %v", err)
+	}
+	if again.Revoked != 0 || again.AlreadyRevoked != 3 {
+		t.Errorf("第二次应 revoked=0 already=3，实际 revoked=%d already=%d", again.Revoked, again.AlreadyRevoked)
+	}
+}
+
+func TestRevokeAccountRejectsZeroUser(t *testing.T) {
+	perms := &fakePerms{allowed: map[string]bool{}}
+	setupTicket(t, perms, defaultIdentity())
+
+	if _, err := service.GetTicketService().RevokeAccount(context.Background(), 0, ""); !errors.Is(err, service.ErrTicketBadRequest) {
+		t.Fatalf("user_id=0 应返回 ErrTicketBadRequest，实际: %v", err)
+	}
+}

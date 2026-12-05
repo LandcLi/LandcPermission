@@ -83,6 +83,20 @@ other:
   permission:
     effective_cache_ttl_seconds: 30
 
+  # 入站服务间调用密钥（可选）
+  #
+  # 目前只有 /api/ticket/revoke-account 用它：账号系统（LandcUserManager）在
+  # 注销/改密之后，带这个头调过来，把这个账号名下所有未过期的票一次性撤掉。
+  #
+  # 为什么不用用户令牌：调用发生时用户可能已经不存在（注销）或手里的令牌
+  # 正要作废（改密）。共享密钥是那个时机唯一可靠的凭证。
+  #
+  # 未配置时该端点恒 401（只会更严格），启动日志会 warn「注销/改密不会级联撤票」。
+  # 必须与 LandcUserManager 的 other.credential_revocation.service_key 完全一致。
+  #
+  # service_auth:
+  #   key: "replace-with-shared-service-key"
+
   # 票据签发（可选）—— LandcNote 的 agent 用票据读写笔记，这张票由本服务签。
   #
   # 不配这一段：整个票据功能关闭，三个端点返回 503 并说明「未配置」。

@@ -87,6 +87,38 @@ type PublicKeyRequest struct {
 	meta.Meta `path:"/api/ticket/pubkey" method:"GET"`
 }
 
+// RevokeAccountRequest 撤销某个账号名下的全部未过期票（D053）。
+//
+// # 为什么这个端点不要用户令牌，要服务密钥
+//
+// 调用方是账号系统（LandcUserManager）的注销/改密流程。那一刻用户可能
+// 已经不存在（注销），或手里的令牌正是即将被作废的那个（改密）——
+// 拿用户令牌调用在这个时机上天然不可靠。而「谁有权撤销」必须钉死，
+// 否则任意人传一个 user_id 就能把别人踢下线。所以：共享密钥 +
+// 只接受内网调用，与 SSO 调 LUM `/userinfo` 的做法同一条路子。
+//
+// 路径放在 `/api/ticket/` 下，但不进「票据端点=用户令牌」那套鉴权：
+// 控制器里第一行校验 X-Service-Key，没配密钥时恒 401（漏配只会更严格）。
+type RevokeAccountRequest struct {
+	meta.Meta `path:"/api/ticket/revoke-account" method:"POST"`
+
+	// UserID 是要撤销的账号 ID（与 LUM users.id 同一套，不是 u- 前缀字符串）。
+	// 主体格式 (`u-<id>`) 由本服务拼，不让账号系统知道票协议的内部写法。
+	UserID uint `json:"user_id" binding:"required"`
+	// Reason 是撤销原因（如 "account-deactivated" / "password-changed"），进审计。
+	Reason string `json:"reason"`
+}
+
+// RevokeAccountResponse 是批量撤销结果。
+type RevokeAccountResponse struct {
+	Subject         string `json:"subject"`
+	Revoked         int    `json:"revoked"`
+	AlreadyRevoked  int    `json:"already_revoked"`
+	Active          int    `json:"active"`
+	Exported        string `json:"exported,omitempty"`
+	RevocationCount int    `json:"revocation_count"`
+}
+
 // PublicKeyResponse 是公钥。
 type PublicKeyResponse struct {
 	// PublicKey 是 64 个 hex 字符（ed25519，32 字节）。

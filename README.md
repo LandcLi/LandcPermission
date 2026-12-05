@@ -464,8 +464,32 @@ curl 'http://127.0.0.1:8082/api/permission/audit/list?actor_id=42' \
 
 **撤销表不能按时间盲删**：撤销文件是全量导出的，删掉一条未过期票的撤销记录，等于让那张票重新可用。脚本先按「对应票已过期」筛撤销，再清签发记录，且长期票对应的撤销永不清理。执行完要**重启 LandcPermission**，让它全量重写撤销文件给数据平面。
 
-## 权限模型
+### 票据接口
 
+| 端点 | 鉴权 | 用途 |
+|---|---|---|
+| `POST /api/ticket/issue` | 调用方的 SSO 令牌（服务端自省） | 用令牌换票 |
+| `POST /api/ticket/revoke` | 调用方的 SSO 令牌（服务端自省） | 撤自己的一张票（按 nonce） |
+| `GET /api/ticket/pubkey` | 无 | 取签发公钥（hex，可能逗号分隔多个） |
+| `GET /api/ticket/audit` | 调用方的 SSO 令牌 | 查签发记录（看全部需要 `ticket:read`） |
+| `POST /api/ticket/revoke-account` | **`X-Service-Key`（服务间）** | 撤账号名下全部未过期票 |
+
+`revoke-account` 是账号生命周期钩子，只给 LandcUserManager 用（注销、改密时级联撤销）：
+
+```bash
+curl -X POST $PERM/api/ticket/revoke-account \
+  -H 'X-Service-Key: <与 other.service_auth.key 一致>' \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":42,"reason":"account-deactivated"}'
+# → data.revoked / already_revoked / active / exported / revocation_count
+```
+
+- 撤的是 `subject_id = u-<id>` **与** `on_behalf_of = u-<id>` 两个方向 —— agent 代他换的票同样停。
+- **为什么不用用户令牌**：调用发生在注销/改密过程中，用户可能已不存在，或手里正是即将作废的那张令牌。
+- `other.service_auth.key` 未配置时该端点**恒 401**（漏配只会更严格），启动日志会 warn 一句「注销/改密不会级联撤销已签发的票」。
+- 撤销后会**同步重写撤销表文件**，数据平面下一次读就能看到。
+
+## 权限模型
 ```
 用户 ──(user_roles)──> 角色 ──(role_permissions)──> 权限(resource + action)
   │                      ↑

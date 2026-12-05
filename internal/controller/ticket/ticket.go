@@ -1,6 +1,7 @@
 package ticket
 
 import (
+	"crypto/subtle"
 	"errors"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	v1 "github.com/LandcLi/LandcPermission/api/ticket/v1"
 	"github.com/LandcLi/LandcPermission/internal/ticket"
 	"github.com/LandcLi/LandcPermission/service"
+	"github.com/LandcLi/LandcPermission/utility/config"
 )
 
 func init() {
@@ -83,6 +85,53 @@ func (c *ticketControllerImpl) Revoke(ctx *gin.Context, req *v1.RevokeTicketRequ
 		RevocationCount: res.RevocationCount,
 	}, nil
 }
+
+func (c *ticketControllerImpl) RevokeAccount(ctx *gin.Context, req *v1.RevokeAccountRequest) (*v1.RevokeAccountResponse, error) {
+	if err := requireServiceKey(ctx); err != nil {
+		return nil, err
+	}
+
+	res, err := service.GetTicketService().RevokeAccount(ctx.Request.Context(), req.UserID, strings.TrimSpace(req.Reason))
+	if err != nil {
+		return nil, mapErr(err)
+	}
+
+	return &v1.RevokeAccountResponse{
+		Subject:         res.Subject,
+		Revoked:         res.Revoked,
+		AlreadyRevoked:  res.AlreadyRevoked,
+		Active:          res.Active,
+		Exported:        res.Exported,
+		RevocationCount: res.RevocationCount,
+	}, nil
+}
+
+// requireServiceKey 校验入站服务间调用凭证。
+//
+// 三个决定：
+//
+//  1. **不接受用户令牌**。调用发生在注销/改密流程中，用户可能已不存在，
+//     或手里正是即将作废的令牌 —— 那个时机上「用户本人授权」不可用。
+//  2. **未配置密钥时恒拒绝**（而不是放行）。漏配的表现是 401 且文案明确，
+//     不是「端点裸奔」。
+//  3. **恒定时间比较**。逐字节比较会把密钥泄漏成响应耗时差；这里成本为零，
+//     没有理由不这么做。
+func requireServiceKey(ctx *gin.Context) error {
+	cfg := config.GetConfig()
+	if cfg.ServiceAuth.Key == "" {
+		return core.NewError(core.ErrorCode(codeUnauthorized),
+			"该端点需要服务间调用凭证，但本服务未配置 other.service_auth.key")
+	}
+	got := ctx.GetHeader(serviceKeyHeader)
+	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(cfg.ServiceAuth.Key)) != 1 {
+		return core.NewError(core.ErrorCode(codeUnauthorized), "服务间调用凭证无效（X-Service-Key）")
+	}
+	return nil
+}
+
+// serviceKeyHeader 是入站服务间调用凭证的请求头名，与 LandcUserManager、
+// LandcSSO 用的同一个（三处必须一致，改一处要同步）。
+const serviceKeyHeader = "X-Service-Key"
 
 func (c *ticketControllerImpl) PublicKey(ctx *gin.Context, _ *v1.PublicKeyRequest) (*v1.PublicKeyResponse, error) {
 	key, err := service.GetTicketService().PublicKey()

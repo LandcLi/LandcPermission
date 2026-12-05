@@ -76,10 +76,31 @@ type TicketService interface {
 	//
 	// 只允许撤销「自己的」票：票的 subject.id 或 on_behalf_of 必须等于
 	// 调用方身份。这不是防篡改（有签名），是防止 A 撤销 B 的票 ——
-	// 那是个拒绝服务面。管理员批量撤销留给后续（需要 ticket:admin 权限点）。
+	// 那是个拒绝服务面。管理员批量撤销留给 RevokeAccount（服务间调用）。
 	//
 	// 撤销成功后**同步重写撤销表文件**，数据平面下一次读就能看到（同机 1 秒内）。
 	Revoke(ctx context.Context, token string, req RevokeRequest) (*RevokeResult, error)
+
+	// RevokeAccount 撤销某个账号名下所有仍可能生效的票（D053）。
+	//
+	// # 为什么需要它
+	//
+	// 票是自包含 ed25519 凭据：数据平面本地验签 + 查撤销表，**不问主体还在不在**
+	// （D018 离线可用的代价）。所以账号注销、改密这些「控制平面的事」碰不到
+	// 已经发出去的票 —— 实测过：注销后旧票仍能读，这不是 bug，是没做。
+	//
+	// 语义是「以这个人为凭据的东西全停」：subject_id = u-<id> 与
+	// on_behalf_of = u-<id> 两个方向都撤（agent 代持票同样算）。
+	//
+	// # 为什么没有 token 参数
+	//
+	// 调用方是账号系统的服务间调用（注销/改密流程），手上没有「这个用户的令牌」——
+	// 用户可能已经不存在了，或正处在改密前一刻。所以身份校验不在这里，
+	// 在控制器层用共享密钥（X-Service-Key）钉死；本方法只管批量撤销。
+	//
+	// 不存在的票、已撤销的票都不算错：这个操作是幂等的，返回值区分
+	// 「这次新撤了几张」与「本来就撤过」。
+	RevokeAccount(ctx context.Context, userID uint, reason string) (*RevokeAccountResult, error)
 
 	// PublicKey 返回签发公钥（hex）。数据平面用它验签。
 	PublicKey() (string, error)
@@ -147,6 +168,22 @@ type RevokeRequest struct {
 type RevokeResult struct {
 	Nonce string
 	// Exported 是重写后的撤销表路径。
+	Exported string
+	// RevocationCount 是撤销表当前总条数。
+	RevocationCount int
+}
+
+// RevokeAccountResult 是按账号批量撤销的结果。
+type RevokeAccountResult struct {
+	// Subject 是被撤销的主体（`u-<id>`），回给调用方便于核对对象。
+	Subject string
+	// Revoked 是本次**新写入**的撤销条数（已撤销的不计入）。
+	Revoked int
+	// AlreadyRevoked 是命中记录里本来就已撤销的条数。
+	AlreadyRevoked int
+	// Active 是本次查到的未过期票总数（= Revoked + AlreadyRevoked）。
+	Active int
+	// Exported 是重写后的撤销表路径。空表示未配置导出（撤销不会传给数据平面）。
 	Exported string
 	// RevocationCount 是撤销表当前总条数。
 	RevocationCount int
@@ -277,6 +314,10 @@ func (unconfiguredTicket) Issue(context.Context, string, IssueRequest) (*IssueRe
 }
 
 func (unconfiguredTicket) Revoke(context.Context, string, RevokeRequest) (*RevokeResult, error) {
+	return nil, ErrTicketNotConfigured
+}
+
+func (unconfiguredTicket) RevokeAccount(context.Context, uint, string) (*RevokeAccountResult, error) {
 	return nil, ErrTicketNotConfigured
 }
 

@@ -18,6 +18,22 @@ type Config struct {
 	Cache    CacheConfig
 	Ticket   TicketConfig
 	Security SecurityConfig
+	// ServiceAuth 是**入站**服务间调用的共享密钥（`other.service_auth` 段）。
+	//
+	// 与 Org.ServiceKey（出站时发给 LandcOrg）方向相反，别混：
+	// 那个是我们证明「我是合法的调用方」，这个是对方证明「我是合法的调用方」。
+	ServiceAuth ServiceAuthConfig
+}
+
+// ServiceAuthConfig 是入站服务间调用的共享密钥。
+//
+// 目前只有一个消费点：`POST /api/ticket/revoke-account`（账号系统注销/改密后
+// 级联撤销票）。它不能用用户令牌鉴权 —— 调用发生时用户可能已经不存在。
+//
+// Key 为空表示**不启用**：此时该端点恒 401（漏配只会更严格，不会放开）。
+// 必须与 LandcUserManager 的 `other.credential_revocation.service_key` 一致。
+type ServiceAuthConfig struct {
+	Key string
 }
 
 // SecurityConfig 是管理面（`/api/permission/*`、`/api/role/*`）的鉴权配置
@@ -232,6 +248,9 @@ func extractConfig(fc *frameconfig.Config) *Config {
 	if v, ok := fc.GetOtherPath("security", "admin_user_ids"); ok {
 		cfg.Security.AdminUserIDs = toUintSlice(v)
 	}
+
+	// 入站服务间调用密钥（other.service_auth.key）。
+	cfg.ServiceAuth.Key = fc.GetOtherString("service_auth", "key")
 
 	// 从框架 LogConfig 转换为 facade.LogConfig
 	cfg.Log = facade.LogConfig{
