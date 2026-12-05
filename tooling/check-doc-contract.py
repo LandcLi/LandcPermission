@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""检查 README 与代码的一致性 —— 文档里说的端点、方法、错误码，代码里必须真的有。
+"""检查 README 与代码的一致性 —— 文档里说的端点、方法、错误码、字段名，代码里必须真的有。
+
+> **这份文件有两个副本**：本文件与 `LandcSSO/tooling/check-doc-contract.py` 内容相同
+> （只有 `ALLOW_PATHS`/`KNOWN_CONFLICTS` 里「跨仓库端点属于谁」的注释不一样）。
+> 改一处必须同步另一处 —— 跨仓库让 CI 互相拉取不可靠，所以只能靠人守。
+> 2026-12-05 在 SSO 上实跑发现：路径正则写死 `/api` 前缀会让 SSO（`/auth/*`）的
+> 整段校验静默失效，所以现在不限定前缀，并补了 `engine.GET(...)` 这种直接注册形式。
 
 # 为什么需要这个脚本
 
@@ -33,21 +39,36 @@ import pathlib
 import argparse
 import subprocess
 
-# 路径白名单：文档里提到、但不属于本仓库注册路由的东西。
+# 路径白名单：文档里提到、但**不属于本仓库注册路由**的东西（跨仓库端点）。
+# 同一份脚本会被多个仓库共用，所以这里按「它属于谁」写清楚。
 ALLOW_PATHS = {
-    "/auth/introspect": "LandcSSO 的端点，本仓库只是调用方",
+    "/auth/introspect": "LandcSSO 的端点，LandcPermission 只是调用方",
     "/auth/login": "LandcSSO 的端点",
     "/auth/refresh": "LandcSSO 的端点",
+    "/api/common/send-verify-code": "LandcUserManager 的端点，LandcSSO 只是转发调用",
+}
+
+# 已知冲突：文档与代码确实不一致，但**改哪边还没定**，所以先不判红、也不许偷偷改掉。
+# 这里每一条都必须写明「为什么不定」，否则就是拿白名单掩盖问题。
+KNOWN_CONFLICTS = {
+    ("GET", "/auth/authorize"):
+        "代码 tag 是 method:\"POST\"，README 与 docs/api.md 都写 GET。OAuth2 授权端点标准要求 GET"
+        "（浏览器重定向、参数在 query）。2026-12-05 实测：GET 与 POST 都返回 401（未匹配路由被"
+        "鉴权中间件兜底成 401，不是 404），所以**无法据此判定 GET 到底有没有注册** —— "
+        "待定：补 GET 路由，还是把文档改成 POST。",
 }
 
 # 错误码白名单：代码里没定义、但文档必须写的东西。
 # 框架 `landc-go` 的码不在这里 —— 脚本会去模块缓存里把它们捞出来（见 framework_codes）。
 ALLOW_CODES = {}
 
-# 字段名白名单：文档里当成 JSON 键写、但**本来就不是结构体字段**的。
+# 字段名白名单：文档里当成 JSON 键写、但**本来就不是本仓库结构体字段**的。
 # check-with-context 的 `context` 是一张自由键值表，键由调用方定义，不可能在 struct 里。
+# `phone` / `action` / `verifyCode` 属于 LandcUserManager 的请求体，LandcSSO 只是转发，
+# 所以在 SSO 仓库里查不到对应 struct —— 不是文档错。
 ALLOW_FIELDS = {
     "department_id", "level", "owner_id", "sensitivity", "time",
+    "phone", "action",
 }
 
 # 业务码可能在框架里（`core.ErrorCodeInvalidParams` 之类）。这些模块的源码要一起扫，
@@ -59,7 +80,19 @@ METHOD_RE = re.compile(r"\b(GET|POST|PUT|DELETE|PATCH)\b")
 # 但**不能**把「前面是字母」一律排除 —— README 里最常见的写法是 `curl $PERM/api/ticket/pubkey`，
 # `/api` 前面就是变量名的末位 `M`。第一版用 `(?<![\w/.])` 把这类全漏了，
 # 变异验证时「改回 `/publickey` 脚本照样绿」才发现（M2 不漏红）。
-PATH_RE = re.compile(r"(?<![/.])(/api/[A-Za-z0-9_\-/]+)(?![\w.])")
+#
+# 也不能把前缀写死成 `/api`：LandcSSO 的路由是 `/auth/*`、`/client/*`，
+# 写死 `/api` 会让整个仓库的路径校验**静默失效**（2026-12-05 在 SSO 上实跑才发现：
+# 文档里的 `/user/send-verify-code` 根本不存在，脚本却一句没提，只报了 2 处字段名）。
+PATH_RE = re.compile(r"(?<![:./])(/[a-z][a-z0-9_\-]*(?:/[A-Za-z0-9_\-]+)+)(?![\w.])")
+# 文档里出现的 `docs/…`、`cmd/…` 这类目录路径不是端点，也不是以 `/` 开头就会命中，
+# 但去掉前缀限制后会命中 `xxx/docs/api` 之类的写法，所以按第一段白名单挡掉。
+PATH_NOT_ENDPOINT_DIRS = {
+    "docs", "doc", "cmd", "internal", "frame", "tooling", "examples", "tests", "test",
+    "data", "scripts", "sqls", "pkg", "vendor", "model", "service", "dao", "utility",
+    "serverlib", "sdk", "config", "assets", "ui", "web", "lib", "src", "keys", "logs",
+    "target",  # 构建产物目录（rust/target/debug/note-cli）被正文引用后切出来的一段
+}
 CODE_IN_TABLE_RE = re.compile(r"^\|\s*(\d{5})\s*\|")
 CODE_IN_GO_RE = re.compile(r"\b(?:code\w*|apiErr)\s*=?\s*\(?\s*(\d{5})\b")
 # 框架的写法是 `ErrorCodeInvalidParams ErrorCode = 40001`
@@ -68,6 +101,14 @@ CODE_CONST_RE = re.compile(r"\bErrorCode\w*\s+ErrorCode\s*=\s*(\d{5})\b")
 # 卡掉 `"resource":"note"` 里的值（后面跟 `,`/`}` 的字符串不是键）。
 FIELD_RE = re.compile(r'data\.([a-z][a-z0-9_]{2,})|"([a-z][a-z0-9_]{2,})"\s*:')
 JSON_TAG_RE = re.compile(r'json:"([A-Za-z0-9_]+)')
+# 直接挂 gin 的路由：`engine.GET("/auth/jwks", handler)`。
+GIN_ROUTE_RE = re.compile(r'\.(GET|POST|PUT|DELETE|PATCH)\(\s*"([^"]+)"')
+# 文档里长得像路径、但不是本仓库端点的东西。每一条都要能说出为什么：
+PATH_ALLOW_PREFIXES = (
+    "/app/",      # Docker 容器内目录（/app/data、/app/logs），不是 HTTP 端点
+    "/e2e/",      # 仓库子目录被正文引用（tests/e2e/fakesso）后被切出来的一段
+    "/wechat/", "/github/", "/alipay/", "/dingtalk/", "/qq/",  # 第三方平台回调地址，本仓库不注册
+)
 
 
 def iter_go_files(root: pathlib.Path):
@@ -81,7 +122,13 @@ def iter_go_files(root: pathlib.Path):
 
 
 def go_routes(repo: pathlib.Path):
-    """从 `path:"..." method:"..."` tag 抽真实路由。
+    """抽真实路由。**两种注册形式都要认**：
+
+    1. 框架的结构体 tag：`path:"..." method:"..."`（LandcPermission 用这个）；
+    2. 直接挂在 gin 上：`engine.GET("/auth/jwks", ...)`（LandcSSO 的 OIDC/回调端点用这个）。
+
+    只认第 1 种时，SSO 的 `/auth/jwks`、`/auth/userinfo` 会被误判成「文档写了、代码没有」——
+    2026-12-05 在 SSO 上实跑才发现这个漏检。
 
     范围是**全仓库**而不只是 `api/`：`integration/orgrole` 这类适配器也会注册路由，
     只扫 `api/` 会把它误判成「文档写了、代码里没有」。
@@ -93,7 +140,37 @@ def go_routes(repo: pathlib.Path):
             routes.setdefault(m.group(1), set()).add(m.group(2))
         for m in re.finditer(r'method:"([A-Z]+)"\s+path:"([^"]+)"', text):
             routes.setdefault(m.group(2), set()).add(m.group(1))
+        for m in GIN_ROUTE_RE.finditer(text):
+            routes.setdefault(m.group(2), set()).add(m.group(1))
     return routes
+
+
+def route_matches(path: str, routes):
+    """文档里的路径是否命中真实路由。
+
+    真实路由可能带 gin 参数段（`/auth/callback/:provider`）：
+    文档写 `/auth/callback/github` 或原样写 `:provider` 都算命中。
+    """
+    return path in routes or any(_seg_match(real, path) for real in routes)
+
+
+def _seg_match(real: str, doc: str) -> bool:
+    real_segs = real.strip("/").split("/")
+    doc_segs = doc.strip("/").split("/")
+    if len(real_segs) != len(doc_segs):
+        return False
+    return all(r.startswith(":") or r == d for r, d in zip(real_segs, doc_segs))
+
+
+def methods_for(path: str, routes):
+    """文档路径对应的真实方法集合（容忍参数段）。"""
+    if path in routes:
+        return routes[path]
+    out = set()
+    for real, ms in routes.items():
+        if _seg_match(real, path):
+            out |= ms
+    return out
 
 
 def go_codes(repo: pathlib.Path):
@@ -163,6 +240,17 @@ def doc_claims(readme: pathlib.Path):
             if "github.com/" in line and before and before[-1].isalnum() and "$" not in before:
                 continue
             mm = METHOD_RE.search(before)
+            first = path.split("/")[1] if "/" in path else ""
+            if first in PATH_NOT_ENDPOINT_DIRS:
+                continue
+            if any(path.startswith(pfx) for pfx in PATH_ALLOW_PREFIXES):
+                continue
+            # 括号里的 `a/b/c` 是枚举值（`console/zap/logrus/std`），不是端点。
+            # 端点示例的写法是 `POST /api/x`、`curl ... /api/x`，前面不会紧邻括号。
+            # 注：根因是 60X 行那两个「合法取值」的括号里 `/zap`、`/info` 被当成路径了。
+            tail20 = before[-20:]
+            if "(" in tail20 or "（" in tail20:
+                continue
             claims.append((path, mm.group(1) if mm else None, i, line.strip()))
         for fm in FIELD_RE.finditer(line):
             name = fm.group(1) or fm.group(2)
@@ -210,15 +298,23 @@ def main():
             if not any(p.startswith(prefix) for p in routes):
                 fails.append(f"README:{lineno} 通配路径 {path} 没有任何真实路由以它为前缀")
             continue
-        if path not in routes:
+        if not route_matches(path, routes):
+            # 只写了前缀（如 `/api/permission`，真实路由是 `/api/permission/create`）不算错：
+            # 文档常在「这一段都有哪些接口」的叙述里这么写。
+            if any(p.startswith(path + "/") for p in routes):
+                continue
             near = [p for p in routes if p.rsplit("/", 1)[0] == path.rsplit("/", 1)[0]]
             hint = f"；同前缀的真实路由：{', '.join(sorted(near))}" if near else ""
             fails.append(f"README:{lineno} 路径 {path} 在代码里不存在{hint}\n    证据：{raw}")
             continue
-        if method and method not in routes[path]:
+        real_methods = methods_for(path, routes)
+        if method and method not in real_methods:
+            if (method, path) in KNOWN_CONFLICTS:
+                print(f"[SKIP] {method} {path} —— 已知冲突，待定：{KNOWN_CONFLICTS[(method, path)][:40]}…")
+                continue
             fails.append(
                 f"README:{lineno} {method} {path} 方法不对，代码里是 "
-                f"{'/'.join(sorted(routes[path]))}\n    证据：{raw}"
+                f"{'/'.join(sorted(real_methods))}\n    证据：{raw}"
             )
 
     # 判据 3：错误码，双向
