@@ -124,6 +124,9 @@ go run ./cmd/api
 默认使用 SQLite，首次启动自动在 `data/landc_permission.db` 建表
 （`database.auto_migrate: true`），无需 MySQL / Redis。
 
+配置路径默认是**当前工作目录**下的 `config.yaml`；要放别处用环境变量
+`LANDC_CONFIG=<路径>` 指定（`data/landc_permission.db` 这类相对路径仍按工作目录算）。
+
 > **这段只能起一个「不签票」的服务。** `config.example.yaml` 里的 `other.ticket`
 > 整段是注释，直接 `cp` 过来的配置**没有** `sso_base_url` / `private_key_file`，
 > 于是 `/api/ticket/issue` 会返回 503。要签票先按「接入一个新应用」那节配好这一段，
@@ -132,6 +135,10 @@ go run ./cmd/api
 ```bash
 curl http://127.0.0.1:8082/health
 ```
+
+> **端口有两个默认值，别混。** 本文所有示例用 `8082`，那是 `config.example.yaml` 里的
+> `server.port`。用 `tooling/deploy-local.sh` 起服务时它的默认端口是 **8080**，脚本会打印
+> `BASE=http://127.0.0.1:8080`，照那个改，或加 `--port 8082` 与本文对齐。
 
 创建角色：
 
@@ -204,6 +211,45 @@ docker run -d --name landc-permission \
 | 运维 / 管理员 | 建权限、给某个人授权 | 一次性（改权限时才来） |
 | 应用 | 拿令牌 → 取公钥 → 换票 → 用票读数据 | 每次启动 / 每张票 |
 
+### 没有 SSO 时：先起一个假 SSO（只在本地试跑需要）
+
+本仓库自带一个只有 `/auth/introspect` 的假 SSO，路径 `tests/e2e/fakesso`。
+默认的 `config.example.yaml` 指向真 SSO（`127.0.0.1:8081`），本机没有它时管理接口返回
+`50002`（HTTP 503，不是 401 也不是权限不足）、换票接口返回 `50300`，消息里会带上
+`dial tcp ... connection refused` 这类原文。
+
+```bash
+# 在 LandcPermission 仓库根目录，前台起（另开一个终端做后面的步骤）
+go run ./tests/e2e/fakesso -addr 127.0.0.1:18081
+```
+
+它认三个**硬编码**令牌，没有别的：
+
+| 令牌 | 自省结果 | 用途 |
+|---|---|---|
+| `user-token` | user 42 / alice，无 `client_id` | 票上记 `kind=user` |
+| `agent-token` | user 42 / alice + `client_id=cli-e2e` | 票上记 `kind=agent`（接入应用走这条） |
+| `other-token` | user 99 / bob | 验「撤掉别人的票」「冒充」这类用例 |
+
+未知令牌返回 `active=false`（OAuth2 规范如此，是 200 不是 401）—— 令牌写错时看到的是
+「未授权」而不是「令牌不存在」，别急着怀疑服务。
+
+把两处配置指向它（`admin_user_ids` 必须是假 SSO 令牌解析出的那个 user）：
+
+```yaml
+other:
+  ticket:
+    sso_base_url: "http://127.0.0.1:18081"
+    private_key_file: "./keys/note-ticket.key"     # 生成方式见下面第 5 条
+    revocation_file: "./data/note-ticket-revocations.txt"
+  security:
+    sso_base_url: "http://127.0.0.1:18081"
+    admin_user_ids: [42]
+```
+
+之后本文所有 `TOKEN` 填 `agent-token`（或 `user-token`）。**换回真 SSO 时这两段都要改回去**，
+`admin_user_ids` 也要换成真 SSO 里的 user_id。
+
 ### 第 0 步（运维）：建权限 + 授权
 
 管理接口认的是 **SSO 令牌**，不是本服务的令牌。所以先要有一个管理员：
@@ -234,11 +280,13 @@ curl -X POST $PERM/api/permission/grant-direct \
 
 ### 第 1~4 步（应用）：四次调用
 
-> **数据平面在哪**：`note-cli` 属于 LandcNote，代码在 **`feat/rust-core` 分支**
-> —— 默认的 `main` 只有 Flutter 端，**没有 `rust/`，也没有 `note-cli`**。
-> 构建：`git clone -b feat/rust-core <LandcNote> && cd LandcNote/rust && cargo build -p note-cli`，
-> 产物在 `rust/target/debug/note-cli`。（2026-12-05 盲测：按默认分支 clone 的人会在
-> 「准备 note-cli」这一步直接卡住，且报错不会把他引向「换分支」。）
+> **数据平面在哪**：`note-cli` 属于 LandcNote，在它的 `rust/` 目录下。
+> 构建：`cd LandcNote/rust && cargo build -p note-cli`，产物在 `rust/target/debug/note-cli`
+> （Windows 上是 `note-cli.exe`）。
+>
+> 2026-12-05 之前 `main` 只有 Flutter 端、**没有 `rust/`**，按默认分支 clone 的人会在
+> 「准备 note-cli」这一步直接卡住，且报错（找不到文件）不会把人引向「换分支」。
+> 现在 `main` 已快进到开发线同一提交，两条分支都能用（`feat/rust-core` 仍在）。
 
 ```bash
 # 1 令牌：走 SSO 登录拿，形如 Authorization: Bearer <token>
@@ -256,6 +304,11 @@ curl -X POST $PERM/api/ticket/issue \
 # 4 用票读数据（数据平面，note-cli 是数据平面的客户端）
 note-cli search "关键词" --ticket <票> --pubkey <公钥> --revocations <撤销表文件>
 ```
+
+**空库先造数据，否则第 4 步一定没结果。** 数据平面读的是本地笔记库，全新环境里它是空的，
+`search` 只会返回空数组 —— 看起来像「票没生效」。造数据要么用不带票的本地方式
+（单机语义，`note-cli add "测试笔记" --db <库文件>`，不需要票），要么换一张带 `note:write`
+的票（`capabilities: [{"resource":"note","actions":["write"]}]`，且第 0 步的授权范围要覆盖它）。
 
 **第 3 步的 `actions` 是数组，不是 `action`。** 权限定义（第 0 步）用的是单数
 `"action":"read"`，票的 capabilities 用的是复数 `"actions":["read"]` —— 把前者的形状
@@ -278,8 +331,11 @@ note-cli search "关键词" --ticket <票> --pubkey <公钥> --revocations <撤�
    `--revocations <文件>` 或设 `LANDC_REVOCATIONS`：数据平面**不猜默认路径**（猜错等于
    放行），所以不给会直接报 usage 错误。跨机部署时要确保这份文件可读，否则数据平面
    fail-closed，所有票都被拒（看起来像「签票坏了」）。
-   **撤销表由谁生成**：控制平面启动时把库里的撤销记录全量写成这个文件
-   （`deploy-local.sh` 会打印它的路径），不是手工维护的。
+   **撤销表由谁生成**：控制平面把库里的撤销记录全量写成这个文件，启动时写一次、
+   每次撤销再重写一次。它**是异步的**：`/health` 通了之后文件才出现（本机实测晚
+   约 0.2 秒，记录多时更久），启动瞬间 `ls` 看不到不代表没生成。只有
+   `deploy-local.sh` 会打印这个路径，手工 `go run` 得从
+   `other.ticket.revocation_file` 看。
 5. **私钥从哪来。** `other.ticket.private_key_file` 要的是 **32 字节 seed 的 hex（64 字符）**，
    用 `cargo run -p ticket-issue -- keygen --out ./keys/note-ticket.key` 生成
    （`ticket-issue` 在 LandcNote 的 `rust/` 下）；`deploy-local.sh` 会自动做这一步并复用已有私钥
@@ -292,7 +348,8 @@ note-cli search "关键词" --ticket <票> --pubkey <公钥> --revocations <撤�
 | 40001 | 请求体不合法（如 `capabilities[0].actions` 为空） | 按上面「第 1~4 步」的形状改：`actions` 是数组，不是 `action` |
 | 40100 | 未授权（管理接口） | 令牌无效或过期，重新登录 |
 | 40300 | 禁止 / 申请的能力超出授权 | 管理接口：找管理员授权；换票：确认 `capabilities` 在已授范围内 |
-| 50002 | 依赖服务不可达（SSO / 数据库） | 找运维，不是权限问题 |
+| 50002 | 依赖服务不可达（管理接口，自省失败） | 找运维，不是权限问题；消息里有 `connection refused` 就说明 SSO 没起 |
+| 50300 | 签票不可用。两种情形共用这个码，看消息分：SSO 不可达（可重试）／「票据能力未启用」（`other.ticket` 没配，要改配置） | 先看消息判断，别一律当配置错 |
 
 ## 使用 SDK（远程调用模式）
 
