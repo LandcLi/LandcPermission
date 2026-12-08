@@ -256,16 +256,29 @@ echo "== 5. Rust 侧验签 =="
 CLI="$NOTE_REPO/rust/target/debug/note-cli$GOEXE"
 MCP_BIN="$NOTE_REPO/rust/target/debug/note-mcp$GOEXE"
 
-# 先无票写入两条笔记（本地全权身份），作为「带票能看到的基线」。
-"$CLI" --json --db "$NOTE_DB_M" add --body @- -- 带票验证笔记 <<< "第一行" >/dev/null
-"$CLI" --json --db "$NOTE_DB_M" add --body @- -- 第二条笔记 <<< "第二行" >/dev/null
+# 先无票写入两条笔记，作为「带票能看到的基线」。
+#
+# **归属必须跟票对上。** 票是 agent 代 `u-42`（`on_behalf_of`），而 D054 的归属隔离
+# 让这张票只看得见 `u-42` 的数据。本地写入默认归 `u-1`，于是从前这条 e2e 会得到
+# 「带票 0 条、无票 2 条」—— 那不是缺陷，是夹具早于 D054。2026-12-06 起它连红三次
+# （本机复现 49/4），就是漏了这一步。
+LANDCNOTE_LOCAL_OWNER=u-42 "$CLI" --json --db "$NOTE_DB_M" add --body @- -- 带票验证笔记 <<< "第一行" >/dev/null
+LANDCNOTE_LOCAL_OWNER=u-42 "$CLI" --json --db "$NOTE_DB_M" add --body @- -- 第二条笔记 <<< "第二行" >/dev/null
+
+# 再写一条**归别人**的。这不是凑数：没有它，「带票看到 2 条」在读过滤整个失效时
+# 也是 2 条（库里只有 u-42 的数据），断言会变成空过。加了之后，过滤一失效就会
+# 看到 3 条 —— 这是这一段唯一能把「隔离在生效」和「隔离没生效」分开的断言。
+LANDCNOTE_LOCAL_OWNER=u-99 "$CLI" --json --db "$NOTE_DB_M" add --body @- -- 别人的笔记 <<< "第三行" >/dev/null
+
 BASE_COUNT="$("$CLI" --json --db "$NOTE_DB_M" search 笔记 | jget "len(d['data']['hits'])")"
-check "无票时能搜到 2 条" "2" "$BASE_COUNT"
+check "无票（系统身份）能看到全部 3 条" "3" "$BASE_COUNT"
 
 TICKETED="$("$CLI" --json --db "$NOTE_DB_M" --pubkey "$PUB" --revocations "$REV_M" --ticket "$TICKET" \
   --as u-42 search 笔记)"
 check "带票也返回 ok" "true" "$(printf '%s' "$TICKETED" | jget "d['ok']")"
-check "带票看到的条数与无票一致" "$BASE_COUNT" "$(printf '%s' "$TICKETED" | jget "len(d['data']['hits'])")"
+# 票上是 u-42（`on_behalf_of`），所以只该看见 u-42 那 2 条。
+TICKET_COUNT="$(printf '%s' "$TICKETED" | jget "len(d['data']['hits'])")"
+check "带票只看见自己那 2 条（别人那条被隔离）" "2" "$TICKET_COUNT"
 
 echo "== 5b. 同一张真票经 MCP =="
 # 为什么单独一段：`mcp-contract.sh` 用的是**本地 `ticket-issue` 签的票**，
@@ -282,7 +295,7 @@ mcp_call() { # 一条 tools/call 请求 → tool 返回的 text（CLI 的 stdout
 }
 MSEARCH="$(mcp_call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"笔记"}}}')"
 check "MCP 带真票返回 ok" "true" "$(printf '%s' "$MSEARCH" | jget "d['ok']")"
-check "MCP 与 CLI 看到的条数一致" "$BASE_COUNT" "$(printf '%s' "$MSEARCH" | jget "len(d['data']['hits'])")"
+check "MCP 与 CLI 看到的条数一致" "$TICKET_COUNT" "$(printf '%s' "$MSEARCH" | jget "len(d['data']['hits'])")"
 
 # 只读票 + 删除 → 拒。这条路是出口条件三「删不掉」在 MCP 侧的落点。
 DID_M="$(printf '%s' "$MSEARCH" | jget "d['data']['hits'][0]['id']")"
@@ -292,7 +305,7 @@ check "MCP 带真票删不掉（not_covered）" "note" \
 # 重新搜一次，而不是复用上面那份结果：复用等于断言「刚才那条命令的输出没变」，
 # 验不到「拒绝之后数据还在」。
 MSEARCH2="$(mcp_call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"query":"笔记"}}}')"
-check "删不掉之后那条还在" "$BASE_COUNT" "$(printf '%s' "$MSEARCH2" | jget "len(d['data']['hits'])")"
+check "删不掉之后那条还在" "$TICKET_COUNT" "$(printf '%s' "$MSEARCH2" | jget "len(d['data']['hits'])")"
 
 echo "== 6. 拒绝路径 =="
 # (a) 用票上没有的身份 —— 票上只有 agent-cli-e2e 和 u-42。
